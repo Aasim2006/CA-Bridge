@@ -10,34 +10,35 @@ def is_cloud_storage_enabled():
 
 
 def _get_s3_client():
-    """Build a boto3 S3 client configured for AWS S3 or Cloudflare R2."""
+    """Build a boto3 S3 client configured for Backblaze B2, Cloudflare R2, or AWS S3."""
     import boto3
+    from botocore.config import Config
 
-    endpoint_url = os.environ.get("S3_ENDPOINT_URL", "").strip() or None
+    endpoint_url = (os.environ.get("S3_ENDPOINT_URL") or "").strip() or None
     access_key = (
-        os.environ.get("AWS_ACCESS_KEY_ID")
-        or os.environ.get("S3_ACCESS_KEY_ID")
+        (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip()
+        or (os.environ.get("S3_ACCESS_KEY_ID") or "").strip()
         or None
     )
     secret_key = (
-        os.environ.get("AWS_SECRET_ACCESS_KEY")
-        or os.environ.get("S3_SECRET_ACCESS_KEY")
+        (os.environ.get("AWS_SECRET_ACCESS_KEY") or "").strip()
+        or (os.environ.get("S3_SECRET_ACCESS_KEY") or "").strip()
         or None
     )
     region = (
-        os.environ.get("AWS_REGION")
-        or os.environ.get("S3_REGION")
-        or ("auto" if endpoint_url else "us-east-1")
+        (os.environ.get("AWS_REGION") or "").strip()
+        or (os.environ.get("S3_REGION") or "").strip()
+        or "us-east-005"
     )
 
-    kwargs = {"region_name": region}
-    if endpoint_url:
-        kwargs["endpoint_url"] = endpoint_url
-    if access_key and secret_key:
-        kwargs["aws_access_key_id"] = access_key
-        kwargs["aws_secret_access_key"] = secret_key
-
-    return boto3.client("s3", **kwargs)
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint_url,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        region_name=region,
+        config=Config(signature_version="s3v4"),
+    )
 
 
 def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, uploads_root, content_type=None):
