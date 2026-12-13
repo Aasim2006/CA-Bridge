@@ -1,11 +1,12 @@
 from contextlib import contextmanager
+import mimetypes
 import os
 import shutil
 import tempfile
 
 
 def is_cloud_storage_enabled():
-    """Return True when an S3/R2 bucket is configured via S3_BUCKET_NAME."""
+    """Return True when an S3/R2/B2 bucket is configured via S3_BUCKET_NAME."""
     return bool(os.environ.get("S3_BUCKET_NAME", "").strip())
 
 
@@ -13,6 +14,9 @@ def _get_s3_client():
     """Build a boto3 S3 client configured for Backblaze B2, Cloudflare R2, or AWS S3."""
     import boto3
     from botocore.config import Config
+
+    os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
 
     endpoint_url = (os.environ.get("S3_ENDPOINT_URL") or "").strip() or None
     access_key = (
@@ -31,24 +35,50 @@ def _get_s3_client():
         or "us-east-005"
     )
 
+    try:
+        s3_config = Config(
+            signature_version="s3v4",
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        )
+    except TypeError:
+        s3_config = Config(signature_version="s3v4")
+
     return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
         aws_access_key_id=access_key,
         aws_secret_access_key=secret_key,
         region_name=region,
-        config=Config(signature_version="s3v4"),
+        config=s3_config,
     )
 
 
 def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, uploads_root, content_type=None):
-    """Store uploaded file bytes to S3/R2 when configured, else to local uploads/ directory."""
+    """Store uploaded file bytes to S3/R2/B2 when configured, else to local uploads/ directory."""
+    if hasattr(file_bytes, "read"):
+        if hasattr(file_bytes, "seek"):
+            try:
+                file_bytes.seek(0)
+            except Exception:
+                pass
+        raw_bytes = file_bytes.read()
+    else:
+        raw_bytes = bytes(file_bytes)
+
+    guessed_type = mimetypes.guess_type(unique_filename)[0]
+    resolved_type = (
+        content_type
+        if content_type and content_type != "application/octet-stream"
+        else (guessed_type or content_type)
+    )
+
     if is_cloud_storage_enabled():
         bucket = os.environ["S3_BUCKET_NAME"].strip()
         object_key = f"firm_{firm_id}/client_{client_id}/{unique_filename}"
-        put_kwargs = {"Bucket": bucket, "Key": object_key, "Body": file_bytes}
-        if content_type:
-            put_kwargs["ContentType"] = content_type
+        put_kwargs = {"Bucket": bucket, "Key": object_key, "Body": raw_bytes}
+        if resolved_type:
+            put_kwargs["ContentType"] = resolved_type
         _get_s3_client().put_object(**put_kwargs)
         return object_key
 
@@ -56,7 +86,7 @@ def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, u
     os.makedirs(target_dir, exist_ok=True)
     abs_path = os.path.join(target_dir, unique_filename)
     with open(abs_path, "wb") as f:
-        f.write(file_bytes)
+        f.write(raw_bytes)
     return os.path.relpath(abs_path, base_dir)
 
 

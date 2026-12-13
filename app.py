@@ -251,6 +251,10 @@ def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, upl
         original_name = uploaded_file.filename.strip()
         safe_name = secure_filename(original_name) or "document"
         unique_name = f"{uuid.uuid4().hex}_{safe_name}"
+        try:
+            uploaded_file.stream.seek(0)
+        except Exception:
+            pass
         file_bytes = uploaded_file.read()
 
         stored_path = save_file_bytes(
