@@ -71,8 +71,8 @@ if not secret_key:
     secret_key = "ca-bridge-phase1-dev-key"
 
 db_url = os.environ.get("DATABASE_URL", "").strip()
-if db_url.startswith("postgres://"):
-    db_url = db_url.replace("postgres://", "postgresql://", 1)
+# requirements.txt installs psycopg2, so force that driver for any postgres URL.
+db_url = re.sub(r"^(postgres|postgresql)(\+\w+)?://", "postgresql+psycopg2://", db_url)
 if not db_url:
     db_url = f"sqlite:///{os.path.join(BASE_DIR, 'ca_bridge.db')}"
 
