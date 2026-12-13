@@ -10,6 +10,7 @@ document.addEventListener("DOMContentLoaded", () => {
     initUploadPreviews();
     initBulkDelete();
     initPasswordValidation();
+    initPasswordToggles();
 });
 
 function initLiveClock() {
@@ -442,6 +443,35 @@ function initPasswordValidation() {
                 }
                 input.focus();
             }
+        });
+    });
+}
+
+function initPasswordToggles() {
+    document.querySelectorAll("[data-password-toggle]").forEach((btn) => {
+        const targetId = btn.getAttribute("data-password-toggle");
+        const input = targetId
+            ? document.getElementById(targetId)
+            : btn.closest(".password-input-wrap")?.querySelector("input");
+        if (!input) return;
+
+        const eyeIcon = btn.querySelector(".icon-eye");
+        const eyeOffIcon = btn.querySelector(".icon-eye-off");
+
+        const syncToggleUi = (isVisible) => {
+            btn.setAttribute("aria-pressed", isVisible ? "true" : "false");
+            btn.setAttribute("aria-label", isVisible ? "Hide password" : "Show password");
+            if (eyeIcon) eyeIcon.hidden = isVisible;
+            if (eyeOffIcon) eyeOffIcon.hidden = !isVisible;
+        };
+
+        input.type = "password";
+        syncToggleUi(false);
+
+        btn.addEventListener("click", () => {
+            const isVisible = input.type === "password";
+            input.type = isVisible ? "text" : "password";
+            syncToggleUi(isVisible);
         });
     });
 }

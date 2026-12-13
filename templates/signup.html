@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import password_toggle_btn %}
 {% block title %}Sign Up{% endblock %}
 
 {% block content %}
@@ -40,12 +41,15 @@
 
         <div class="form-group">
             <label for="password">Password</label>
-            <input type="password"
-                   id="password"
-                   name="password"
-                   placeholder="Min 6 chars, 1 capital letter, 1 number"
-                   data-password-input
-                   required>
+            <div class="password-input-wrap">
+                <input type="password"
+                       id="password"
+                       name="password"
+                       placeholder="Min 6 chars, 1 capital letter, 1 number"
+                       data-password-input
+                       required>
+                {{ password_toggle_btn("password") }}
+            </div>
             <ul class="password-rules" data-password-rules>
                 <li data-rule="length">At least 6 characters</li>
                 <li data-rule="upper">At least 1 capital letter (A-Z)</li>

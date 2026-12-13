@@ -1410,6 +1410,49 @@ select:focus {
     justify-content: flex-start;
 }
 
+/* Password visibility toggle */
+.password-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+}
+
+.password-input-wrap input {
+    width: 100%;
+    padding-right: 2.75rem;
+}
+
+.password-toggle {
+    position: absolute;
+    right: 0.35rem;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.password-toggle:hover {
+    color: var(--text);
+    background: var(--surface-subtle);
+}
+
+.password-toggle:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 1px;
+    color: var(--primary);
+}
+
 @media (max-width: 980px) {
     .dashboard-layout {
         grid-template-columns: 1fr;

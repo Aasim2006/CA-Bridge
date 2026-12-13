@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import password_toggle_btn %}
 {% block title %}Settings{% endblock %}
 
 {% block content %}
@@ -137,15 +138,18 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="form-grid-2">
                 {% if current_user.is_admin %}
-                <label class="form-field">
-                    <span>Type <code>DELETE</code> to confirm</span>
-                    <input type="text" name="confirm_text" placeholder="DELETE" autocomplete="off" required>
-                </label>
+                <div class="form-group">
+                    <label for="delete-confirm-text">Type <code>DELETE</code> to confirm</label>
+                    <input type="text" id="delete-confirm-text" name="confirm_text" placeholder="DELETE" autocomplete="off" required>
+                </div>
                 {% endif %}
-                <label class="form-field">
-                    <span>Current Password</span>
-                    <input type="password" name="current_password" placeholder="Enter your current password" autocomplete="current-password" required>
-                </label>
+                <div class="form-group">
+                    <label for="delete-current-password">Current Password</label>
+                    <div class="password-input-wrap">
+                        <input type="password" id="delete-current-password" name="current_password" placeholder="Enter your current password" autocomplete="current-password" required>
+                        {{ password_toggle_btn("delete-current-password") }}
+                    </div>
+                </div>
             </div>
             <div class="danger-actions">
                 {% if current_user.is_admin %}
