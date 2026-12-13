@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import io
 import logging
 import mimetypes
 import os
@@ -6,30 +7,24 @@ import shutil
 import tempfile
 
 
+def _clean_env(name):
+    """Return environment variable value stripped of whitespace and CR/LF characters."""
+    raw = os.environ.get(name) or ""
+    return raw.replace("\r", "").replace("\n", "").strip()
+
+
 def is_cloud_storage_enabled():
     """Return True when an S3/R2/B2 bucket is configured via S3_BUCKET_NAME."""
-    return bool((os.environ.get("S3_BUCKET_NAME") or "").strip())
+    return bool(_clean_env("S3_BUCKET_NAME"))
 
 
 def _get_s3_settings():
-    """Read and strip S3/R2/B2 environment configuration."""
-    bucket = (os.environ.get("S3_BUCKET_NAME") or "").strip()
-    endpoint_url = (os.environ.get("S3_ENDPOINT_URL") or "").strip() or None
-    access_key = (
-        (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip()
-        or (os.environ.get("S3_ACCESS_KEY_ID") or "").strip()
-        or None
-    )
-    secret_key = (
-        (os.environ.get("AWS_SECRET_ACCESS_KEY") or "").strip()
-        or (os.environ.get("S3_SECRET_ACCESS_KEY") or "").strip()
-        or None
-    )
-    region = (
-        (os.environ.get("AWS_REGION") or "").strip()
-        or (os.environ.get("S3_REGION") or "").strip()
-        or "us-east-005"
-    )
+    """Read and sanitize S3/R2/B2 environment configuration."""
+    bucket = _clean_env("S3_BUCKET_NAME")
+    endpoint_url = _clean_env("S3_ENDPOINT_URL") or None
+    access_key = _clean_env("AWS_ACCESS_KEY_ID") or _clean_env("S3_ACCESS_KEY_ID") or None
+    secret_key = _clean_env("AWS_SECRET_ACCESS_KEY") or _clean_env("S3_SECRET_ACCESS_KEY") or None
+    region = _clean_env("AWS_REGION") or _clean_env("S3_REGION") or "us-east-005"
     return bucket, endpoint_url, access_key, secret_key, region
 
 
@@ -43,6 +38,12 @@ def _get_logger():
     except Exception:
         pass
     return logging.getLogger(__name__)
+
+
+def _prepare_b2_request(request, **kwargs):
+    """Strip Expect: 100-continue and force Connection: close for Backblaze B2 S3 gateway stability."""
+    request.headers.pop("Expect", None)
+    request.headers["Connection"] = "close"
 
 
 def _get_s3_client():
@@ -61,16 +62,20 @@ def _get_s3_client():
             s3={"addressing_style": "path"},
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
-            retries={"max_attempts": 2, "mode": "standard"},
+            connect_timeout=15,
+            read_timeout=60,
+            retries={"max_attempts": 1},
         )
     except TypeError:
         s3_config = Config(
             signature_version="s3v4",
             s3={"addressing_style": "path"},
-            retries={"max_attempts": 2, "mode": "standard"},
+            connect_timeout=15,
+            read_timeout=60,
+            retries={"max_attempts": 1},
         )
 
-    return boto3.client(
+    client = boto3.client(
         "s3",
         endpoint_url=endpoint_url,
         region_name=region,
@@ -78,6 +83,8 @@ def _get_s3_client():
         aws_secret_access_key=secret_key,
         config=s3_config,
     )
+    client.meta.events.register("before-send.s3.*", _prepare_b2_request)
+    return client
 
 
 def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, uploads_root, content_type=None):
@@ -100,21 +107,41 @@ def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, u
     )
 
     if is_cloud_storage_enabled():
+        from boto3.s3.transfer import TransferConfig
+
         bucket, endpoint_url, _, _, region = _get_s3_settings()
         object_key = f"firm_{firm_id}/client_{client_id}/{unique_filename}"
-        put_kwargs = {
-            "Bucket": bucket,
-            "Key": object_key,
-            "Body": raw_bytes,
-            "ContentLength": len(raw_bytes),
-        }
-        if resolved_type:
-            put_kwargs["ContentType"] = resolved_type
+        extra_args = {"ContentType": resolved_type} if resolved_type else None
+        transfer_config = TransferConfig(
+            multipart_threshold=4 * 1024 * 1024,
+            multipart_chunksize=4 * 1024 * 1024,
+            max_concurrency=1,
+        )
+        s3_client = _get_s3_client()
         try:
-            _get_s3_client().put_object(**put_kwargs)
+            if hasattr(s3_client, "upload_fileobj"):
+                upload_kwargs = {"Config": transfer_config}
+                if extra_args:
+                    upload_kwargs["ExtraArgs"] = extra_args
+                s3_client.upload_fileobj(
+                    io.BytesIO(raw_bytes),
+                    bucket,
+                    object_key,
+                    **upload_kwargs,
+                )
+            else:
+                put_kwargs = {
+                    "Bucket": bucket,
+                    "Key": object_key,
+                    "Body": raw_bytes,
+                    "ContentLength": len(raw_bytes),
+                }
+                if resolved_type:
+                    put_kwargs["ContentType"] = resolved_type
+                s3_client.put_object(**put_kwargs)
         except Exception:
             _get_logger().exception(
-                "S3 put_object failed (bucket=%s, endpoint_url=%s, region=%s, key=%s, bytes=%d)",
+                "S3 upload failed (bucket=%s, endpoint_url=%s, region=%s, key=%s, bytes=%d)",
                 bucket,
                 endpoint_url,
                 region,
@@ -133,7 +160,7 @@ def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, u
 
 
 def read_file_bytes(stored_path, base_dir):
-    """Read file bytes from local disk or S3/R2; return None if missing."""
+    """Read file bytes from local disk or S3/R2/B2; return None if missing."""
     if not stored_path:
         return None
 
@@ -143,7 +170,7 @@ def read_file_bytes(stored_path, base_dir):
             return f.read()
 
     if is_cloud_storage_enabled():
-        bucket = os.environ["S3_BUCKET_NAME"].strip()
+        bucket, _, _, _, _ = _get_s3_settings()
         try:
             resp = _get_s3_client().get_object(Bucket=bucket, Key=stored_path)
             return resp["Body"].read()
@@ -154,7 +181,7 @@ def read_file_bytes(stored_path, base_dir):
 
 
 def delete_stored_file(stored_path, base_dir):
-    """Delete a stored file from local disk and/or S3/R2 without raising on missing files."""
+    """Delete a stored file from local disk and/or S3/R2/B2 without raising on missing files."""
     if not stored_path:
         return
 
@@ -163,7 +190,7 @@ def delete_stored_file(stored_path, base_dir):
         os.remove(local_path)
 
     if is_cloud_storage_enabled():
-        bucket = os.environ["S3_BUCKET_NAME"].strip()
+        bucket, _, _, _, _ = _get_s3_settings()
         try:
             _get_s3_client().delete_object(Bucket=bucket, Key=stored_path)
         except Exception:
@@ -172,7 +199,7 @@ def delete_stored_file(stored_path, base_dir):
 
 @contextmanager
 def materialize_temp_file(stored_path, original_filename, base_dir):
-    """Yield a readable local file path for extractors, downloading from S3/R2 if needed."""
+    """Yield a readable local file path for extractors, downloading from S3/R2/B2 if needed."""
     local_path = os.path.join(base_dir, stored_path) if stored_path else ""
     if local_path and os.path.isfile(local_path):
         yield local_path
@@ -195,13 +222,13 @@ def materialize_temp_file(stored_path, original_filename, base_dir):
 
 
 def delete_firm_storage(firm_id, uploads_root):
-    """Remove all stored files for a firm from local uploads/ and S3/R2 prefix if enabled."""
+    """Remove all stored files for a firm from local uploads/ and S3/R2/B2 prefix if enabled."""
     firm_dir = os.path.join(uploads_root, f"firm_{firm_id}")
     if os.path.isdir(firm_dir):
         shutil.rmtree(firm_dir, ignore_errors=True)
 
     if is_cloud_storage_enabled():
-        bucket = os.environ["S3_BUCKET_NAME"].strip()
+        bucket, _, _, _, _ = _get_s3_settings()
         prefix = f"firm_{firm_id}/"
         try:
             client = _get_s3_client()
