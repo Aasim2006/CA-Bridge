@@ -455,14 +455,9 @@ function initPasswordToggles() {
             : btn.closest(".password-input-wrap")?.querySelector("input");
         if (!input) return;
 
-        const eyeIcon = btn.querySelector(".icon-eye");
-        const eyeOffIcon = btn.querySelector(".icon-eye-off");
-
         const syncToggleUi = (isVisible) => {
             btn.setAttribute("aria-pressed", isVisible ? "true" : "false");
             btn.setAttribute("aria-label", isVisible ? "Hide password" : "Show password");
-            if (eyeIcon) eyeIcon.hidden = isVisible;
-            if (eyeOffIcon) eyeOffIcon.hidden = !isVisible;
         };
 
         input.type = "password";

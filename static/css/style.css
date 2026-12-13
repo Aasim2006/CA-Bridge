@@ -1453,6 +1453,22 @@ select:focus {
     color: var(--primary);
 }
 
+.password-toggle .icon-eye {
+    display: block;
+}
+
+.password-toggle .icon-eye-off {
+    display: none;
+}
+
+.password-toggle[aria-pressed="true"] .icon-eye {
+    display: none;
+}
+
+.password-toggle[aria-pressed="true"] .icon-eye-off {
+    display: block;
+}
+
 @media (max-width: 980px) {
     .dashboard-layout {
         grid-template-columns: 1fr;
