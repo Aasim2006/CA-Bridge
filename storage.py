@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import logging
 import mimetypes
 import os
 import shutil
@@ -7,17 +8,12 @@ import tempfile
 
 def is_cloud_storage_enabled():
     """Return True when an S3/R2/B2 bucket is configured via S3_BUCKET_NAME."""
-    return bool(os.environ.get("S3_BUCKET_NAME", "").strip())
+    return bool((os.environ.get("S3_BUCKET_NAME") or "").strip())
 
 
-def _get_s3_client():
-    """Build a boto3 S3 client configured for Backblaze B2, Cloudflare R2, or AWS S3."""
-    import boto3
-    from botocore.config import Config
-
-    os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
-    os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
-
+def _get_s3_settings():
+    """Read and strip S3/R2/B2 environment configuration."""
+    bucket = (os.environ.get("S3_BUCKET_NAME") or "").strip()
     endpoint_url = (os.environ.get("S3_ENDPOINT_URL") or "").strip() or None
     access_key = (
         (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip()
@@ -34,22 +30,52 @@ def _get_s3_client():
         or (os.environ.get("S3_REGION") or "").strip()
         or "us-east-005"
     )
+    return bucket, endpoint_url, access_key, secret_key, region
+
+
+def _get_logger():
+    """Return Flask app.logger when inside app context, otherwise module logger."""
+    try:
+        from flask import current_app, has_app_context
+
+        if has_app_context():
+            return current_app.logger
+    except Exception:
+        pass
+    return logging.getLogger(__name__)
+
+
+def _get_s3_client():
+    """Build a boto3 S3 client configured for Backblaze B2, Cloudflare R2, or AWS S3."""
+    import boto3
+    from botocore.config import Config
+
+    os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
+
+    _, endpoint_url, access_key, secret_key, region = _get_s3_settings()
 
     try:
         s3_config = Config(
             signature_version="s3v4",
+            s3={"addressing_style": "path"},
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
+            retries={"max_attempts": 2, "mode": "standard"},
         )
     except TypeError:
-        s3_config = Config(signature_version="s3v4")
+        s3_config = Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            retries={"max_attempts": 2, "mode": "standard"},
+        )
 
     return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
+        region_name=region,
         aws_access_key_id=access_key,
         aws_secret_access_key=secret_key,
-        region_name=region,
         config=s3_config,
     )
 
@@ -74,12 +100,28 @@ def save_file_bytes(firm_id, client_id, unique_filename, file_bytes, base_dir, u
     )
 
     if is_cloud_storage_enabled():
-        bucket = os.environ["S3_BUCKET_NAME"].strip()
+        bucket, endpoint_url, _, _, region = _get_s3_settings()
         object_key = f"firm_{firm_id}/client_{client_id}/{unique_filename}"
-        put_kwargs = {"Bucket": bucket, "Key": object_key, "Body": raw_bytes}
+        put_kwargs = {
+            "Bucket": bucket,
+            "Key": object_key,
+            "Body": raw_bytes,
+            "ContentLength": len(raw_bytes),
+        }
         if resolved_type:
             put_kwargs["ContentType"] = resolved_type
-        _get_s3_client().put_object(**put_kwargs)
+        try:
+            _get_s3_client().put_object(**put_kwargs)
+        except Exception:
+            _get_logger().exception(
+                "S3 put_object failed (bucket=%s, endpoint_url=%s, region=%s, key=%s, bytes=%d)",
+                bucket,
+                endpoint_url,
+                region,
+                object_key,
+                len(raw_bytes),
+            )
+            raise
         return object_key
 
     target_dir = os.path.join(uploads_root, f"firm_{firm_id}", f"client_{client_id}")
