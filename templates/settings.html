@@ -1,0 +1,168 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+
+{% block content %}
+<section class="page-header">
+    <div>
+        <h1>Firm Settings &amp; Categories</h1>
+        <p class="muted">Configure document categories for {{ current_firm.firm_name }}</p>
+    </div>
+</section>
+
+<div class="two-col-grid">
+    <section class="card">
+        <div class="card-header">
+            <div>
+                <h2>Built-in Default Categories</h2>
+                <p class="muted small-text">Standard accounting categories included for every firm (read-only).</p>
+            </div>
+            <span class="badge badge-muted">System Default</span>
+        </div>
+
+        <ul class="category-list">
+            {% for category in default_categories %}
+            <li class="category-row">
+                <div>
+                    <strong>{{ category.name }}</strong>
+                    <span class="muted small-text">Built-in summary row</span>
+                </div>
+                <span class="badge badge-muted">Read-Only</span>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+
+    <section class="card">
+        <div class="card-header">
+            <div>
+                <h2>Custom Firm Categories</h2>
+                <p class="muted small-text">Add firm-specific categories (they will appear as separate summary rows in future Excel exports).</p>
+            </div>
+        </div>
+
+        <form action="{{ url_for('add_category') }}" method="post" class="inline-add-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="text" name="name" maxlength="100" placeholder="e.g. Freight &amp; Logistics Bills" required>
+            <button type="submit" class="btn btn-primary">Add Category</button>
+        </form>
+
+        {% if custom_categories %}
+        <ul class="category-list">
+            {% for category in custom_categories %}
+            <li class="category-row">
+                <div>
+                    <strong>{{ category.name }}</strong>
+                    <span class="muted small-text">Custom firm category</span>
+                </div>
+                <form action="{{ url_for('delete_category', category_id=category.id) }}" method="post" class="inline-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit"
+                            class="btn btn-danger-ghost btn-sm"
+                            data-confirm="Delete custom category '{{ category.name }}'?">
+                        Delete
+                    </button>
+                </form>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <div class="empty-state compact">
+            <h3>No custom categories yet</h3>
+            <p class="muted">Add categories like Petty Cash, Utility Bills, or Credit Notes above.</p>
+        </div>
+        {% endif %}
+    </section>
+</div>
+
+<section class="card section-block">
+    <div class="card-header">
+        <h2>Firm Profile Summary</h2>
+    </div>
+    <dl class="profile-grid">
+        <div>
+            <dt>Firm Name</dt>
+            <dd>{{ current_firm.firm_name }}</dd>
+        </div>
+        <div>
+            <dt>Address</dt>
+            <dd>{{ current_firm.address }}</dd>
+        </div>
+        <div>
+            <dt>Active Plan</dt>
+            <dd>{{ current_firm.plan_label }} ({{ current_firm.max_logins }} logins, {{ "{:,}".format(current_firm.page_quota) }} pages)</dd>
+        </div>
+        <div>
+            <dt>Registered On</dt>
+            <dd>{{ current_firm.created_at.strftime('%d %b %Y') }}</dd>
+        </div>
+    </dl>
+</section>
+
+<section class="card section-block danger-zone-card">
+    <div class="card-header">
+        <div>
+            <h2>Account &amp; Danger Zone</h2>
+            <p class="muted small-text">Manage your current session or permanently delete your account.</p>
+        </div>
+    </div>
+
+    <div class="account-session-row">
+        <div>
+            <strong>Sign Out of Session</strong>
+            <p class="muted small-text">Signed in as {{ current_user.name }} ({{ current_user.email }} &middot; {{ current_user.role | title }})</p>
+        </div>
+        <form action="{{ url_for('logout') }}" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-secondary">Logout</button>
+        </form>
+    </div>
+
+    <hr class="danger-divider">
+
+    <div class="danger-zone-body">
+        <div>
+            <h3 class="danger-heading">Permanently Delete Account</h3>
+            {% if current_user.is_admin %}
+            <p class="muted small-text">
+                As the firm <strong>Admin</strong>, this will permanently delete <strong>{{ current_firm.firm_name }}</strong> along with all team logins, clients, uploaded documents, custom categories, activity logs, and stored files. This action cannot be undone.
+            </p>
+            {% else %}
+            <p class="muted small-text">
+                This will permanently delete your staff login (<strong>{{ current_user.email }}</strong>) and sign you out immediately. Your firm and client records will remain intact.
+            </p>
+            {% endif %}
+        </div>
+
+        <form action="{{ url_for('delete_account') }}" method="post" class="danger-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-grid-2">
+                {% if current_user.is_admin %}
+                <label class="form-field">
+                    <span>Type <code>DELETE</code> to confirm</span>
+                    <input type="text" name="confirm_text" placeholder="DELETE" autocomplete="off" required>
+                </label>
+                {% endif %}
+                <label class="form-field">
+                    <span>Current Password</span>
+                    <input type="password" name="current_password" placeholder="Enter your current password" autocomplete="current-password" required>
+                </label>
+            </div>
+            <div class="danger-actions">
+                {% if current_user.is_admin %}
+                <button type="submit"
+                        class="btn btn-danger"
+                        data-confirm="Permanently delete {{ current_firm.firm_name }}, all users, clients, and uploaded files? This cannot be undone.">
+                    Permanently Delete Firm &amp; Account
+                </button>
+                {% else %}
+                <button type="submit"
+                        class="btn btn-danger"
+                        data-confirm="Permanently delete your staff account? This action cannot be undone.">
+                    Permanently Delete My Account
+                </button>
+                {% endif %}
+            </div>
+        </form>
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Login{% endblock %}
+
+{% block content %}
+<section class="auth-card">
+    <div class="auth-header">
+        <div class="brand-mark brand-mark-lg">CA</div>
+        <h1>Sign in to CA Bridge</h1>
+        <p class="muted">Multi-tenant pre-accounting workspace for Chartered Accountants</p>
+    </div>
+
+    <form action="{{ url_for('login') }}" method="post" class="stack-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-group">
+            <label for="email">Work Email</label>
+            <input type="email" id="email" name="email" value="{{ email or '' }}" placeholder="partner@firmname.in" required autofocus>
+        </div>
+
+        <div class="form-group">
+            <label for="password">Password</label>
+            <input type="password" id="password" name="password" placeholder="Enter your password" required>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Log In</button>
+    </form>
+
+    <div class="auth-footer">
+        <span class="muted">New CA firm?</span>
+        <a href="{{ url_for('signup') }}">Start your 14-day free trial</a>
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,982 @@
+import csv
+from datetime import datetime
+import io
+import os
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+
+from models import Document
+from storage import materialize_temp_file
+
+ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
+DMY_DATE_RE = re.compile(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b")
+TEXT_DATE_RE = re.compile(
+    r"\b(\d{1,2})[-\s]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-\s,]+(\d{2,4})\b",
+    re.IGNORECASE,
+)
+
+DOC_NUM_PATTERNS = (
+    re.compile(
+        r"(?:invoice|bill|payment|voucher|receipt|utr|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#?\-]\s*([A-Z0-9][A-Z0-9\-\/]{1,28})",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bB\.?\s*No\.?\s*[:.\-]?\s*([A-Z0-9][A-Z0-9\-\/]{1,20})", re.IGNORECASE),
+    re.compile(r"(?:^|\s)No\.?\s*[:#\-]\s*([A-Z0-9][A-Z0-9\-\/]{1,24})", re.IGNORECASE),
+    re.compile(r"\b((?:INV|BILL|SI|PB|PY|REF|UTR)[A-Z0-9\-_\/]{1,18})\b", re.IGNORECASE),
+)
+
+PARTY_LABEL_RE = re.compile(
+    r"^(?:suppl[il]er\s*/?\s*vendor|vendor(?:\s*name)?|supplier(?:\s*name)?|party\s*name|merchant|customer(?:\s*name)?|m/s)\s*[:?\-]*\s*(.*)$",
+    re.IGNORECASE,
+)
+
+TAXABLE_RE = re.compile(
+    r"(?:total\s*taxable(?:\s*amount|\s*value)?|taxable(?:\s*amount|\s*value)?|sub\s*total|subtotal|base\s*amount)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+TAX_COMPONENT_RE = re.compile(
+    r"\b(?:cgst|sgst|igst)(?:\s*@\s*\d+(?:\.\d+)?%?)?\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+TAX_FALLBACK_RE = re.compile(
+    r"\b(?:total\s*tax|tax\s*amount|gst\s*amount)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+TOTAL_PATTERNS = (
+    re.compile(
+        r"(?:grand\s*total|invoice\s*total|net\s*payable|amount\s*payable|amount\s*pa[il]d)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:total\s*debits|closing\s*balance)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!taxable\s)(?<!sub\s)(?<!sub)\btotal\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        re.IGNORECASE,
+    ),
+)
+
+BANK_KEYWORDS = (
+    "bank statement",
+    "statement of account",
+    "currentaccountstatement",
+    "current account",
+    "passbook",
+    "ifsc",
+    "opening balance",
+    "closing balance",
+    "total debits",
+    "total credits",
+    "neft",
+    "rtgs",
+    "imps",
+    "upi",
+    "account summary",
+    "statebankofindia",
+    "hdfc",
+    "icici",
+    "sbi",
+    "axis bank",
+    "kotak",
+    "bank",
+)
+
+SALES_KEYWORDS = (
+    "sales invoice",
+    "sale invoice",
+    "tax invoice",
+    "sold to",
+    "bill to",
+    "billed to",
+    "customer",
+    "buyer",
+    "output gst",
+    "sales",
+    "sale_",
+    "sales_",
+)
+
+PURCHASE_KEYWORDS = (
+    "purchase bill",
+    "purchase invoice",
+    "purchase order",
+    "purchasebill",
+    "cashmemo",
+    "cash memo",
+    "suppller",
+    "supplier",
+    "vendor",
+    "bill from",
+    "expense",
+    "input gst",
+    "purchase",
+    "bno.",
+    "dinein",
+    "restaurant",
+    "pur_",
+    "bill_",
+    "vendor_",
+)
+
+_RAPID_OCR_ENGINE = None
+
+
+def _get_rapid_ocr():
+    """Lazily initialize and cache the RapidOCR engine."""
+    global _RAPID_OCR_ENGINE
+    if _RAPID_OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        _RAPID_OCR_ENGINE = RapidOCR()
+    return _RAPID_OCR_ENGINE
+
+
+def _parse_float(raw_value):
+    if raw_value is None:
+        return 0.0
+    cleaned = str(raw_value).replace(",", "").replace("₹", "").strip()
+    cleaned = re.sub(r"^[Rr](?=\d)", "", cleaned)
+    match = re.search(r"\d+(?:\.\d+)?", cleaned)
+    if not match:
+        return 0.0
+    try:
+        return round(float(match.group(0)), 2)
+    except ValueError:
+        return 0.0
+
+
+def _normalize_year(year_int):
+    if year_int < 100:
+        return 2000 + year_int
+    return year_int
+
+
+def _normalize_date(raw_text):
+    if not raw_text:
+        return ""
+    text = str(raw_text).strip()
+
+    match = TEXT_DATE_RE.search(text)
+    if match:
+        day, mon, year = int(match.group(1)), match.group(2)[:3], _normalize_year(int(match.group(3)))
+        try:
+            return datetime.strptime(f"{day} {mon} {year}", "%d %b %Y").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    match = ISO_DATE_RE.search(text)
+    if match:
+        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if 2000 <= year <= 2100:
+            try:
+                return datetime(year, month, day).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+
+    match = DMY_DATE_RE.search(text)
+    if match:
+        day, month, year = int(match.group(1)), int(match.group(2)), _normalize_year(int(match.group(3)))
+        if 2000 <= year <= 2100:
+            try:
+                return datetime(year, month, day).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+
+    return ""
+
+
+def _group_ocr_boxes_into_lines(ocr_results):
+    """Cluster RapidOCR bounding boxes into horizontal reading-order lines."""
+    if not ocr_results:
+        return []
+
+    items = []
+    for entry in ocr_results:
+        box, text = entry[0], (entry[1] or "").strip()
+        if not text:
+            continue
+        ys = [pt[1] for pt in box]
+        xs = [pt[0] for pt in box]
+        y_mid = (min(ys) + max(ys)) / 2.0
+        height = max(12.0, max(ys) - min(ys))
+        items.append((y_mid, min(xs), height, text))
+
+    items.sort(key=lambda it: (it[0], it[1]))
+
+    rows = []
+    for item in items:
+        y_mid, x_left, height, text = item
+        if rows:
+            row_y, row_h, row_items = rows[-1]
+            tolerance = max(18.0, row_h * 0.65)
+            if abs(y_mid - row_y) <= tolerance:
+                row_items.append((x_left, text))
+                rows[-1] = (
+                    (row_y * (len(row_items) - 1) + y_mid) / len(row_items),
+                    max(row_h, height),
+                    row_items,
+                )
+                continue
+        rows.append((y_mid, height, [(x_left, text)]))
+
+    lines = []
+    for _, _, row_items in rows:
+        row_items.sort(key=lambda pair: pair[0])
+        lines.append("  ".join(pair[1] for pair in row_items))
+    return lines
+
+
+def _extract_xlsx_text(abs_path):
+    try:
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(abs_path, data_only=True, read_only=True)
+        lines = []
+        for sheet in wb.worksheets:
+            for row in sheet.iter_rows(values_only=True):
+                cells = [str(cell).strip() for cell in row if cell is not None and str(cell).strip()]
+                if cells:
+                    lines.append(" | ".join(cells))
+        wb.close()
+        return "\n".join(lines)
+    except Exception:
+        pass
+
+    try:
+        with zipfile.ZipFile(abs_path, "r") as zf:
+            shared_strings = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in root.iter():
+                    if si.tag.endswith("}t") and si.text:
+                        shared_strings.append(si.text)
+
+            lines = []
+            sheet_names = sorted(
+                name for name in zf.namelist() if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+            )
+            for sheet_name in sheet_names:
+                root = ET.fromstring(zf.read(sheet_name))
+                for row in root.iter():
+                    if not row.tag.endswith("}row"):
+                        continue
+                    row_vals = []
+                    for cell in row:
+                        cell_type = cell.attrib.get("t", "")
+                        val_text = ""
+                        for child in cell:
+                            if child.tag.endswith("}v") and child.text:
+                                if cell_type == "s" and child.text.isdigit():
+                                    idx = int(child.text)
+                                    if 0 <= idx < len(shared_strings):
+                                        val_text = shared_strings[idx]
+                                else:
+                                    val_text = child.text
+                            elif child.tag.endswith("}is"):
+                                val_text = "".join(child.itertext())
+                        if val_text.strip():
+                            row_vals.append(val_text.strip())
+                    if row_vals:
+                        lines.append(" | ".join(row_vals))
+            return "\n".join(lines)
+    except Exception:
+        return ""
+
+
+def _extract_pdf_text(abs_path):
+    try:
+        import pdfplumber  # type: ignore
+
+        with pdfplumber.open(abs_path) as pdf:
+            text = "\n".join((page.extract_text() or "") for page in pdf.pages)
+            if text.strip():
+                return text
+    except Exception:
+        pass
+
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            pdf_mod = __import__(mod_name)
+            reader = pdf_mod.PdfReader(abs_path)
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+            if text.strip():
+                return text
+        except Exception:
+            continue
+
+    try:
+        with open(abs_path, "rb") as f:
+            raw = f.read(512 * 1024)
+        chunks = re.findall(rb"[A-Za-z0-9][A-Za-z0-9\s\-\/:.,@#&*()_+=]{3,}", raw)
+        return "\n".join(chunk.decode("latin-1", errors="ignore") for chunk in chunks[:500])
+    except Exception:
+        return ""
+
+
+def _extract_image_text(abs_path):
+    """Preprocess image with Pillow and extract reading-order lines via RapidOCR (with Tesseract fallback)."""
+    try:
+        import numpy as np  # type: ignore
+        from PIL import Image, ImageOps  # type: ignore
+
+        with Image.open(abs_path) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            w, h = img.size
+            max_dim = max(w, h)
+            if max_dim < 500:
+                img = img.resize((w * 3, h * 3), Image.Resampling.LANCZOS)
+            elif max_dim < 1200:
+                img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
+
+            try:
+                ocr = _get_rapid_ocr()
+                results, _ = ocr(np.array(img))
+                lines = _group_ocr_boxes_into_lines(results)
+                if lines:
+                    return "\n".join(lines)
+            except Exception:
+                pass
+
+            try:
+                import pytesseract  # type: ignore
+
+                return pytesseract.image_to_string(img)
+            except Exception:
+                return ""
+    except Exception:
+        return ""
+
+
+def extract_text_from_file(abs_path, original_filename):
+    """Extract readable text from TXT, CSV, XLSX, PDF, or image files with safe fallbacks."""
+    ext = os.path.splitext(original_filename)[1].lower()
+    if ext in {".csv", ".txt"}:
+        try:
+            with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read(512 * 1024)
+        except Exception:
+            return ""
+    if ext == ".xlsx":
+        return _extract_xlsx_text(abs_path)
+    if ext == ".pdf":
+        return _extract_pdf_text(abs_path)
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        return _extract_image_text(abs_path)
+    return ""
+
+
+def classify_document(original_filename, extracted_text, custom_category_names=None):
+    """Heuristically classify an Auto-Detect document and return (category, is_uncertain)."""
+    haystack = f"{original_filename}\n{extracted_text}".lower()
+
+    for custom_name in custom_category_names or ():
+        if custom_name.lower() in haystack:
+            return custom_name, False
+
+    bank_score = sum(1 for kw in BANK_KEYWORDS if kw in haystack)
+    sales_score = sum(1 for kw in SALES_KEYWORDS if kw in haystack)
+    purchase_score = sum(1 for kw in PURCHASE_KEYWORDS if kw in haystack)
+
+    if "tax invoice" in haystack:
+        sales_score += 2
+    if "cashmemo" in haystack or "cash memo" in haystack or "purchasebill" in haystack:
+        purchase_score += 2
+    if "currentaccountstatement" in haystack or "opening balance" in haystack:
+        bank_score += 2
+
+    if sales_score == 0 and purchase_score == 0 and ("invoice" in haystack or "inv_" in haystack or "inv-" in haystack):
+        sales_score = 1
+
+    scores = {
+        "Bank Statements": bank_score,
+        "Sales Invoices": sales_score,
+        "Purchase Bills": purchase_score,
+    }
+    best_cat = max(scores, key=scores.get)
+    best_score = scores[best_cat]
+    top_ties = [cat for cat, score in scores.items() if score == best_score and score > 0]
+
+    if best_score == 0 or len(top_ties) > 1:
+        return "Needs Review", True
+
+    return best_cat, False
+
+
+def _extract_from_tabular_rows(rows):
+    """Extract primary accounting fields from structured dict rows (CSV or XLSX)."""
+    if not rows:
+        return None
+    first_row = rows[0]
+    norm_row = {(k or "").strip().lower(): (str(v) if v is not None else "").strip() for k, v in first_row.items()}
+
+    doc_date = ""
+    doc_number = ""
+    party_name = ""
+    taxable = 0.0
+    tax = 0.0
+    total = 0.0
+
+    for key, val in norm_row.items():
+        if not val:
+            continue
+        if not doc_date and ("date" in key):
+            doc_date = _normalize_date(val)
+        elif not doc_number and any(tok in key for tok in ("invoice", "bill", "doc_no", "doc no", "ref", "utr", "number")):
+            doc_number = val[:100]
+        elif not party_name and any(tok in key for tok in ("party", "vendor", "supplier", "customer", "client", "name", "description", "narration")):
+            party_name = val[:150]
+        elif taxable == 0.0 and any(tok in key for tok in ("taxable", "subtotal", "sub_total", "base")):
+            taxable = _parse_float(val)
+        elif tax == 0.0 and any(tok in key for tok in ("tax", "gst", "cgst", "sgst", "igst")):
+            tax = _parse_float(val)
+        elif total == 0.0 and any(tok in key for tok in ("total", "amount", "payable", "debit", "credit", "withdrawal", "deposit", "closing")):
+            total = _parse_float(val)
+
+    if any([doc_date, doc_number, party_name, taxable, tax, total]):
+        return {
+            "doc_date": doc_date,
+            "doc_number": doc_number,
+            "party_name": party_name,
+            "taxable_amount": taxable,
+            "tax_amount": tax,
+            "total_amount": total,
+        }
+    return None
+
+
+def _read_tabular_dicts(abs_path, original_filename):
+    ext = os.path.splitext(original_filename)[1].lower()
+    if ext == ".csv":
+        try:
+            import pandas as pd  # type: ignore
+
+            df = pd.read_csv(abs_path, dtype=str, keep_default_na=False)
+            return df.to_dict(orient="records")
+        except Exception:
+            try:
+                with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                    return list(csv.DictReader(f))
+            except Exception:
+                return []
+    if ext == ".xlsx":
+        try:
+            import pandas as pd  # type: ignore
+
+            df = pd.read_excel(abs_path, dtype=str).fillna("")
+            return df.to_dict(orient="records")
+        except Exception:
+            return []
+    return []
+
+
+def _is_table_header_line(line):
+    low = line.lower()
+    header_hits = sum(
+        1 for tok in ("s.no", "particulars", "qty", "rate", "hsn", "description", "unit", "amount") if tok in low
+    )
+    return header_hits >= 2
+
+
+def _clean_party(text):
+    cleaned = re.sub(r"\s*\([\d,.\s]+\)\s*$", "", text or "").strip(" :?|-")
+    return cleaned[:150]
+
+
+def _extract_party_from_lines(lines):
+    """Extract merchant/supplier/customer name from OCR/text lines."""
+    for idx, line in enumerate(lines):
+        m = PARTY_LABEL_RE.match(line.strip())
+        if m:
+            candidate = _clean_party(m.group(1))
+            if candidate and candidate.lower() not in {"cash/self", "name", "[name]", "none"} and not _is_table_header_line(candidate):
+                return candidate
+            if m.group(1).strip().lower() == "cash/self":
+                break
+            if idx + 1 < len(lines):
+                nxt = _clean_party(lines[idx + 1])
+                if nxt and not _normalize_date(nxt) and not re.match(r"^[\d,().]+$", nxt) and not _is_table_header_line(nxt):
+                    return nxt
+
+    for line in lines[:5]:
+        low = line.lower()
+        if "statebankofindia" in low:
+            return "State Bank of India"
+        if "bank" in low and "statement" not in low:
+            return re.sub(r"[^A-Za-z0-9\s&\-.]", "", line).strip()[:150]
+
+    skip_words = {
+        "invoice",
+        "tax invoice",
+        "cashmemo",
+        "cash memo",
+        "newpayment",
+        "currentaccountstatement",
+        "[company name]",
+        "receipt",
+        "bill",
+    }
+    for line in lines[:4]:
+        clean = _clean_party(line)
+        low = clean.lower()
+        if len(clean) < 3 or low in skip_words or _is_table_header_line(clean):
+            continue
+        if clean.startswith("[") or _normalize_date(clean):
+            continue
+        if any(tok in low for tok in ("gstin", "gtin", "phone", "email", "address", "no.", "date:")):
+            continue
+        if re.search(r"[A-Za-z]{3,}", clean):
+            return clean
+
+    return ""
+
+
+def _extract_primary_date(lines, combined_text):
+    """Prefer primary Invoice/Payment/Document Date over P.O. Date or Period end."""
+    for line in lines:
+        low = line.lower()
+        if "p.o." in low or "po-" in low or "dt." in low:
+            continue
+        if any(tok in low for tok in ("invoice date", "payment date", "date:", "date ", "period:")):
+            dt = _normalize_date(line)
+            if dt:
+                return dt
+
+    for line in lines:
+        if "p.o." in line.lower() or "po-" in line.lower():
+            continue
+        dt = _normalize_date(line)
+        if dt:
+            return dt
+
+    return _normalize_date(combined_text)
+
+
+def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
+    """Extract accounting fields from file text, tabular rows, and filename."""
+    combined = f"{original_filename}\n{extracted_text}"
+
+    tabular_fields = None
+    if abs_path and os.path.splitext(original_filename)[1].lower() in {".csv", ".xlsx"}:
+        rows = _read_tabular_dicts(abs_path, original_filename)
+        tabular_fields = _extract_from_tabular_rows(rows)
+
+    if tabular_fields:
+        doc_date = tabular_fields["doc_date"] or _normalize_date(combined)
+        doc_number = tabular_fields["doc_number"]
+        party_name = tabular_fields["party_name"]
+        taxable = tabular_fields["taxable_amount"]
+        tax = tabular_fields["tax_amount"]
+        total = tabular_fields["total_amount"]
+    else:
+        lines = [ln.strip() for ln in (extracted_text or "").splitlines() if ln.strip()]
+        doc_date = _extract_primary_date(lines, combined)
+
+        reserved_doc_tokens = {"no", "number", "date", "null", "payment", "invoice", "bill", "ref"}
+        doc_number = ""
+        for idx, line in enumerate(lines):
+            for pattern in DOC_NUM_PATTERNS:
+                m = pattern.search(line)
+                if m:
+                    candidate = m.group(1).strip()
+                    if candidate.lower() not in reserved_doc_tokens and any(ch.isdigit() for ch in candidate):
+                        doc_number = candidate[:100]
+                        break
+            if doc_number:
+                break
+            if re.search(r"(?:invoice|bill|payment)\s*no\.?\s*[?:]?$", line, re.IGNORECASE) and idx + 1 < len(lines):
+                nxt = lines[idx + 1].strip()
+                if (
+                    re.match(r"^[A-Z0-9][A-Z0-9\-\/]{1,25}$", nxt, re.IGNORECASE)
+                    and nxt.lower() not in reserved_doc_tokens
+                    and any(ch.isdigit() for ch in nxt)
+                    and not _normalize_date(nxt)
+                ):
+                    doc_number = nxt[:100]
+                    break
+            # Also handle label line "Payment No?  Payment Date?" followed by "PY8/22-23  14-03-2025"
+            if re.search(r"(?:invoice|bill|payment)\s*no\.?", line, re.IGNORECASE) and idx + 1 < len(lines):
+                for tok in lines[idx + 1].split():
+                    if (
+                        re.match(r"^[A-Z0-9][A-Z0-9\-\/]{1,25}$", tok, re.IGNORECASE)
+                        and tok.lower() not in reserved_doc_tokens
+                        and any(ch.isdigit() for ch in tok)
+                        and not _normalize_date(tok)
+                    ):
+                        doc_number = tok[:100]
+                        break
+                if doc_number:
+                    break
+
+        party_name = _extract_party_from_lines(lines)
+
+        norm_text = re.sub(r"(?:^|\s)[Rr](?=\d)", " ", extracted_text or "")
+
+        taxable_match = TAXABLE_RE.search(norm_text)
+        taxable = _parse_float(taxable_match.group(1)) if taxable_match else 0.0
+
+        gst_parts = [_parse_float(m.group(1)) for m in TAX_COMPONENT_RE.finditer(norm_text)]
+        if gst_parts:
+            tax = round(sum(gst_parts), 2)
+        else:
+            tax_match = TAX_FALLBACK_RE.search(norm_text)
+            tax = _parse_float(tax_match.group(1)) if tax_match else 0.0
+
+        total = 0.0
+        for pat in TOTAL_PATTERNS:
+            m = pat.search(norm_text)
+            if m:
+                total = _parse_float(m.group(1))
+                if total > 0:
+                    break
+
+        # Next-line fallback for "AmountPaid" / "Total Debits" headers printed above values
+        if total == 0.0:
+            for idx, line in enumerate(lines[:-1]):
+                if re.search(r"(?:grand\s*total|amount\s*pa[il]d|total\s*debits)", line, re.IGNORECASE):
+                    nums = [_parse_float(n) for n in re.findall(r"\b[\d,]+(?:\.\d{2})?\b", lines[idx + 1])]
+                    valid_nums = [v for v in nums if v > 0]
+                    if valid_nums:
+                        total = valid_nums[-1]
+                        break
+
+        # Guard against spurious OCR tax exceeding total
+        if total > 0 and tax > total:
+            tax = 0.0
+
+    if total == 0.0 and taxable > 0:
+        total = round(taxable + tax, 2)
+    elif taxable == 0.0 and total > 0 and tax > 0 and total >= tax:
+        taxable = round(total - tax, 2)
+
+    return {
+        "doc_date": doc_date,
+        "doc_number": doc_number,
+        "party_name": party_name,
+        "taxable_amount": taxable,
+        "tax_amount": tax,
+        "total_amount": total,
+    }
+
+
+def recompute_client_guardrails(client_id, firm_id):
+    """Re-evaluate wrong-month, duplicate, and unclear-field flags for a client's documents."""
+    docs = Document.query.filter_by(client_id=client_id, firm_id=firm_id).all()
+
+    sig_counts = {}
+    for doc in docs:
+        if doc.status == "Excluded":
+            continue
+        doc_num = (doc.doc_number or "").strip().lower()
+        party = (doc.party_name or "").strip().lower()
+        total = round(float(doc.total_amount or 0.0), 2)
+        if doc_num and party and total > 0:
+            sig = (doc_num, party, total)
+            sig_counts[sig] = sig_counts.get(sig, 0) + 1
+
+    for doc in docs:
+        reasons = []
+
+        is_dup = False
+        if doc.status != "Excluded":
+            doc_num = (doc.doc_number or "").strip().lower()
+            party = (doc.party_name or "").strip().lower()
+            total = round(float(doc.total_amount or 0.0), 2)
+            if doc_num and party and total > 0 and sig_counts.get((doc_num, party, total), 0) > 1:
+                is_dup = True
+                reasons.append("Duplicate invoice")
+        doc.is_duplicate = is_dup
+
+        is_wrong = False
+        doc_date = (doc.doc_date or "").strip()
+        if len(doc_date) >= 7 and re.match(r"^\d{4}-\d{2}", doc_date):
+            if doc_date[:7] != doc.batch_month:
+                is_wrong = True
+                reasons.append("Wrong month")
+        doc.is_wrong_month = is_wrong
+
+        missing_fields = (
+            not doc_date
+            or not (doc.party_name or "").strip()
+            or float(doc.total_amount or 0.0) <= 0.0
+            or doc.assigned_category == "Needs Review"
+        )
+        doc.needs_review_flag = missing_fields
+        if missing_fields:
+            reasons.append("Unclear/missing fields")
+
+        doc.flag_reason = ", ".join(reasons)
+
+
+def _extract_bank_entries_from_doc(doc, base_dir):
+    """Parse individual bank transaction entries from a Bank Statements document."""
+    with materialize_temp_file(doc.stored_path, doc.original_filename, base_dir) as abs_path:
+        return _parse_bank_entries_from_path(abs_path, doc)
+
+
+def _parse_bank_entries_from_path(abs_path, doc):
+    entries = []
+
+    if abs_path and os.path.isfile(abs_path):
+        ext = os.path.splitext(doc.original_filename)[1].lower()
+        if ext in {".csv", ".xlsx"}:
+            rows = _read_tabular_dicts(abs_path, doc.original_filename)
+            for idx, row in enumerate(rows, start=1):
+                norm = {(k or "").strip().lower(): (str(v) if v is not None else "").strip() for k, v in row.items()}
+                tx_date = ""
+                ref = ""
+                desc = ""
+                debit = 0.0
+                credit = 0.0
+                amount = 0.0
+
+                for k, v in norm.items():
+                    if not v:
+                        continue
+                    if not tx_date and "date" in k:
+                        tx_date = _normalize_date(v)
+                    elif not ref and any(tok in k for tok in ("ref", "utr", "chq", "cheque", "txn", "voucher", "doc")):
+                        ref = v
+                    elif not desc and any(tok in k for tok in ("desc", "narration", "particular", "party", "remark", "detail")):
+                        desc = v
+                    elif "debit" in k or "withdrawal" in k or k == "dr":
+                        debit = _parse_float(v)
+                    elif "credit" in k or "deposit" in k or k == "cr":
+                        credit = _parse_float(v)
+                    elif amount == 0.0 and any(tok in k for tok in ("amount", "total")):
+                        amount = _parse_float(v)
+
+                tx_type = "Debit" if debit > 0 else ("Credit" if credit > 0 else "Entry")
+                tx_amt = debit if debit > 0 else (credit if credit > 0 else amount)
+                if tx_amt > 0:
+                    entries.append({
+                        "entry_id": f"{doc.id}-{idx}",
+                        "doc_id": doc.id,
+                        "source_filename": doc.original_filename,
+                        "date": tx_date or doc.doc_date or "",
+                        "ref": ref or doc.doc_number or "",
+                        "description": desc or doc.party_name or doc.original_filename,
+                        "tx_type": tx_type,
+                        "amount": round(tx_amt, 2),
+                    })
+        else:
+            text = extract_text_from_file(abs_path, doc.original_filename)
+            raw_lines = text.splitlines()
+            prev_balance = None
+            for idx, line in enumerate(raw_lines, start=1):
+                low = line.lower()
+                if "opening" in low or "closing" in low or "period:" in low:
+                    bal_nums = re.findall(r"\b\d[\d,]*\.\d{2}\b", line)
+                    if "opening" in low and bal_nums:
+                        prev_balance = _parse_float(bal_nums[-1])
+                    continue
+
+                line_date = _normalize_date(line)
+                if not line_date:
+                    continue
+
+                dec_nums = [_parse_float(n) for n in re.findall(r"\b\d[\d,]*\.\d{2}\b", line)]
+                if not dec_nums:
+                    continue
+
+                if len(dec_nums) >= 2:
+                    tx_amt = dec_nums[-2]
+                    curr_balance = dec_nums[-1]
+                else:
+                    tx_amt = dec_nums[0]
+                    curr_balance = None
+
+                if tx_amt <= 0:
+                    continue
+
+                if curr_balance is not None and prev_balance is not None:
+                    tx_type = "Credit" if curr_balance > prev_balance else "Debit"
+                elif any(tok in low for tok in ("cr", "deposit", "sales")):
+                    tx_type = "Credit"
+                else:
+                    tx_type = "Debit"
+
+                if curr_balance is not None:
+                    prev_balance = curr_balance
+
+                ref_match = re.search(r"\b((?:NEFT|RTGS|IMPS|UPI)\d{6,16}|\d{5,8})\b", line)
+                ref = ref_match.group(1) if ref_match else ""
+
+                desc = line
+                desc = TEXT_DATE_RE.sub("", desc)
+                desc = ISO_DATE_RE.sub("", desc)
+                desc = DMY_DATE_RE.sub("", desc)
+                desc = re.sub(r"\b\d[\d,]*\.\d{2}\b", "", desc)
+                if ref:
+                    desc = desc.replace(ref, "")
+                desc = re.sub(r"\bProcessed\b", "", desc, flags=re.IGNORECASE)
+                desc = re.sub(r"\s{2,}", " ", desc).strip(" -|")
+
+                if not desc and idx >= 2:
+                    prev_line = raw_lines[idx - 2].strip()
+                    prev_low = prev_line.lower()
+                    if (
+                        prev_line
+                        and not _normalize_date(prev_line)
+                        and not any(h in prev_low for h in ("balance", "credit", "debit", "opening", "remarks/description"))
+                    ):
+                        desc = prev_line
+
+                entries.append({
+                    "entry_id": f"{doc.id}-{idx}",
+                    "doc_id": doc.id,
+                    "source_filename": doc.original_filename,
+                    "date": line_date,
+                    "ref": ref,
+                    "description": desc[:120] or doc.original_filename,
+                    "tx_type": tx_type,
+                    "amount": round(tx_amt, 2),
+                })
+
+    if not entries and float(doc.total_amount or 0.0) > 0:
+        entries.append({
+            "entry_id": f"{doc.id}-0",
+            "doc_id": doc.id,
+            "source_filename": doc.original_filename,
+            "date": doc.doc_date or "",
+            "ref": doc.doc_number or "",
+            "description": doc.party_name or doc.original_filename,
+            "tx_type": "Entry",
+            "amount": round(float(doc.total_amount), 2),
+        })
+
+    return entries
+
+
+def _dates_within_window(date_a, date_b, max_days=15):
+    if not date_a or not date_b:
+        return True
+    try:
+        da = datetime.strptime(date_a[:10], "%Y-%m-%d")
+        db_ = datetime.strptime(date_b[:10], "%Y-%m-%d")
+        return abs((da - db_).days) <= max_days
+    except ValueError:
+        return True
+
+
+def build_bank_reconciliation(documents, base_dir, client_name, period_label):
+    """Cross-check Sales Invoices & Purchase Bills against Bank Statements and draft a follow-up note."""
+    active_docs = [d for d in documents if d.status != "Excluded"]
+    bank_docs = [d for d in active_docs if d.assigned_category == "Bank Statements"]
+    bill_docs = [d for d in active_docs if d.assigned_category in ("Sales Invoices", "Purchase Bills")]
+
+    bank_entries = []
+    for bdoc in bank_docs:
+        bank_entries.extend(_extract_bank_entries_from_doc(bdoc, base_dir))
+
+    used_entry_ids = set()
+    matched = []
+    unmatched_bills = []
+
+    for bill in bill_docs:
+        bill_amt = round(float(bill.total_amount or 0.0), 2)
+        if bill_amt <= 0:
+            unmatched_bills.append(bill)
+            continue
+
+        bill_ref = (bill.doc_number or "").strip().lower()
+        bill_party_tokens = [
+            tok for tok in re.split(r"[^a-z0-9]+", (bill.party_name or "").lower()) if len(tok) >= 3
+        ]
+
+        best_entry = None
+        best_score = -1
+        best_reason = ""
+
+        for entry in bank_entries:
+            if entry["entry_id"] in used_entry_ids:
+                continue
+            if abs(entry["amount"] - bill_amt) > 1.0:
+                continue
+            if not _dates_within_window(bill.doc_date, entry["date"], max_days=15):
+                continue
+
+            score = 1
+            reasons = ["Amount match"]
+            haystack = f"{entry['ref']} {entry['description']}".lower()
+            if bill_ref and bill_ref in haystack:
+                score += 4
+                reasons.append("Ref match")
+            if bill_party_tokens and any(tok in haystack for tok in bill_party_tokens):
+                score += 2
+                reasons.append("Party match")
+            if bill.doc_date and entry["date"] and bill.doc_date[:10] == entry["date"][:10]:
+                score += 1
+                reasons.append("Same date")
+
+            if score > best_score:
+                best_score = score
+                best_entry = entry
+                best_reason = " + ".join(reasons)
+
+        if best_entry is not None:
+            used_entry_ids.add(best_entry["entry_id"])
+            matched.append({"bill": bill, "bank_entry": best_entry, "reason": best_reason})
+        else:
+            unmatched_bills.append(bill)
+
+    unmatched_bank_entries = [e for e in bank_entries if e["entry_id"] not in used_entry_ids]
+    flagged_docs = [d for d in active_docs if d.is_duplicate or d.is_wrong_month or d.needs_review_flag]
+
+    note_lines = [
+        f"Subject: Missing Bills & Clarification Follow-Up — {client_name} ({period_label})",
+        "",
+        f"Hi {client_name} Team,",
+        f"While reviewing your pre-accounting documents for {period_label}, we noted the following items that need bills or clarification:",
+        "",
+    ]
+
+    if unmatched_bank_entries:
+        note_lines.append("1. Bank Entries Missing Supporting Invoices/Bills:")
+        for entry in unmatched_bank_entries:
+            dt = entry["date"] or "Date N/A"
+            ref = f" (Ref: {entry['ref']})" if entry["ref"] else ""
+            note_lines.append(
+                f"   - {dt} | {entry['description']}{ref} | Rs. {entry['amount']:,.2f} [{entry['tx_type']}]"
+            )
+        note_lines.append("")
+
+    if unmatched_bills:
+        note_lines.append("2. Invoices/Bills Not Matched in Uploaded Bank Statements (pending/cash/missing bank page?):")
+        for bill in unmatched_bills:
+            dt = bill.doc_date or "Date N/A"
+            num = bill.doc_number or bill.original_filename
+            party = bill.party_name or "Party N/A"
+            note_lines.append(
+                f"   - {dt} | {bill.assigned_category} | {num} ({party}) | Rs. {float(bill.total_amount or 0):,.2f}"
+            )
+        note_lines.append("")
+
+    if flagged_docs:
+        note_lines.append("3. Flagged Documents Requiring Verification:")
+        for fdoc in flagged_docs:
+            note_lines.append(
+                f"   - {fdoc.original_filename}: {fdoc.flag_reason or 'Needs review'}"
+            )
+        note_lines.append("")
+
+    if not unmatched_bank_entries and not unmatched_bills and not flagged_docs:
+        note_lines = [
+            f"Reconciliation Complete — {client_name} ({period_label})",
+            "",
+            "All uploaded Sales Invoices, Purchase Bills, and Bank Statement entries are matched with zero flagged items.",
+        ]
+    else:
+        note_lines.extend([
+            "Please share the missing PDFs/images or reply via your upload link at your earliest convenience.",
+            "Thank you!",
+        ])
+
+    return {
+        "bank_entries_count": len(bank_entries),
+        "matched": matched,
+        "unmatched_bills": unmatched_bills,
+        "unmatched_bank_entries": unmatched_bank_entries,
+        "followup_note": "\n".join(note_lines),
+    }

@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}Team & Plan{% endblock %}
+
+{% block content %}
+<section class="page-header">
+    <div>
+        <h1>Team &amp; Plan Management</h1>
+        <p class="muted">Manage staff logins and preview plan tiers for {{ current_firm.firm_name }}</p>
+    </div>
+    <div class="seat-summary-pill">
+        <span class="meta-label">Active Logins</span>
+        <strong>{{ active_login_count }} / {{ current_firm.max_logins }}</strong>
+    </div>
+</section>
+
+{% if not current_user.is_admin %}
+<div class="flash-alert flash-warning">
+    <span>You are signed in as <strong>Staff</strong>. Only firm Admins can add/deactivate staff logins or switch plan tiers.</span>
+</div>
+{% endif %}
+
+<div class="two-col-grid">
+    <section class="card">
+        <div class="card-header">
+            <h2>Firm Team Members</h2>
+            <span class="muted small-text">{{ members | length }} total account{{ '' if members | length == 1 else 's' }}</span>
+        </div>
+
+        <div class="table-wrap">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>Email &amp; Mobile</th>
+                        <th>Role</th>
+                        <th>Status</th>
+                        {% if current_user.is_admin %}
+                        <th class="text-right">Action</th>
+                        {% endif %}
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for member in members %}
+                    <tr>
+                        <td>
+                            <strong>{{ member.name }}</strong>
+                            {% if member.id == current_user.id %}
+                            <span class="muted small-text">(You)</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <div>{{ member.email }}</div>
+                            <div class="muted small-text">{{ member.mobile }}</div>
+                        </td>
+                        <td><span class="role-badge role-{{ member.role }}">{{ member.role | title }}</span></td>
+                        <td>
+                            {% if member.is_active %}
+                            <span class="badge badge-ok">Active</span>
+                            {% else %}
+                            <span class="badge badge-muted">Deactivated</span>
+                            {% endif %}
+                        </td>
+                        {% if current_user.is_admin %}
+                        <td class="text-right">
+                            {% if member.id != current_user.id %}
+                            <form action="{{ url_for('toggle_staff_status', user_id=member.id) }}" method="post" class="inline-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                {% if member.is_active %}
+                                <button type="submit" class="btn btn-danger-ghost btn-sm">Deactivate</button>
+                                {% else %}
+                                <button type="submit" class="btn btn-secondary btn-sm">Activate</button>
+                                {% endif %}
+                            </form>
+                            {% else %}
+                            <span class="muted small-text">Owner</span>
+                            {% endif %}
+                        </td>
+                        {% endif %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="card">
+        <div class="card-header">
+            <h2>Add Staff Login</h2>
+            <span class="muted small-text">{{ active_login_count }} of {{ current_firm.max_logins }} seats used</span>
+        </div>
+
+        {% if not current_user.is_admin %}
+        <p class="muted">Only your firm admin can invite or create staff logins.</p>
+        {% elif active_login_count >= current_firm.max_logins %}
+        <div class="empty-state compact">
+            <h3>Seat Limit Reached</h3>
+            <p class="muted">Your <strong>{{ current_firm.plan_label }}</strong> plan allows {{ current_firm.max_logins }} active logins. Switch to Growth (5) or Scale (10), or deactivate an existing login.</p>
+        </div>
+        {% else %}
+        <form action="{{ url_for('add_staff') }}" method="post" class="stack-form" data-password-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-group">
+                <label for="staff-name">Staff Name</label>
+                <input type="text" id="staff-name" name="name" placeholder="Priya Nair" required>
+            </div>
+            <div class="form-group">
+                <label for="staff-mobile">Mobile Number</label>
+                <input type="tel" id="staff-mobile" name="mobile" placeholder="+91 98111 22334" required>
+            </div>
+            <div class="form-group">
+                <label for="staff-email">Email</label>
+                <input type="email" id="staff-email" name="email" placeholder="priya@firmname.in" required>
+            </div>
+            <div class="form-group">
+                <label for="staff-password">Temporary Password</label>
+                <input type="password"
+                       id="staff-password"
+                       name="password"
+                       placeholder="Min 6 chars, 1 capital letter, 1 number"
+                       data-password-input
+                       required>
+                <ul class="password-rules" data-password-rules>
+                    <li data-rule="length">At least 6 characters</li>
+                    <li data-rule="upper">At least 1 capital letter (A-Z)</li>
+                    <li data-rule="digit">At least 1 number (0-9)</li>
+                </ul>
+                <p class="field-error" data-password-error hidden></p>
+            </div>
+            <button type="submit" class="btn btn-primary btn-block">Create Staff Login</button>
+        </form>
+        {% endif %}
+    </section>
+</div>
+
+<section class="card section-block">
+    <div class="card-header">
+        <div>
+            <h2>Subscription Plan Tiers</h2>
+            <p class="muted small-text">Switch tiers anytime to test seat limits and monthly page quotas.</p>
+        </div>
+        <span class="plan-badge plan-{{ current_firm.plan_tier }}">Current: {{ current_firm.plan_label }}</span>
+    </div>
+
+    <div class="plans-grid">
+        {% for tier_key, cfg in plan_tiers.items() %}
+        <div class="plan-card {% if current_firm.plan_tier == tier_key %}plan-card-active{% endif %}">
+            <div class="plan-card-top">
+                <h3>{{ cfg.label }}</h3>
+                {% if current_firm.plan_tier == tier_key %}
+                <span class="badge badge-ok">Active</span>
+                {% endif %}
+            </div>
+            <ul class="plan-specs">
+                <li><strong>{{ cfg.max_logins }}</strong> active logins (incl. admin)</li>
+                <li><strong>{{ "{:,}".format(cfg.page_quota) }}</strong> pages / month</li>
+                {% if tier_key == 'trial' %}
+                <li>14-day evaluation period</li>
+                {% endif %}
+            </ul>
+            {% if current_user.is_admin %}
+            <form action="{{ url_for('switch_plan_tier') }}" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="plan_tier" value="{{ tier_key }}">
+                <button type="submit"
+                        class="btn {% if current_firm.plan_tier == tier_key %}btn-secondary{% else %}btn-primary{% endif %} btn-block btn-sm"
+                        {% if current_firm.plan_tier == tier_key %}disabled{% endif %}>
+                    {% if current_firm.plan_tier == tier_key %}Selected{% else %}Switch to {{ cfg.label }}{% endif %}
+                </button>
+            </form>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Sign Up{% endblock %}
+
+{% block content %}
+<section class="auth-card auth-card-wide">
+    <div class="auth-header">
+        <div class="brand-mark brand-mark-lg">CA</div>
+        <h1>Register Your CA Firm</h1>
+        <p class="muted">Starts automatically on a 14-day Free Trial (150 pages, 2 logins)</p>
+    </div>
+
+    <form action="{{ url_for('signup') }}" method="post" class="stack-form" data-password-form>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-grid-2">
+            <div class="form-group">
+                <label for="name">Your Name</label>
+                <input type="text" id="name" name="name" value="{{ form_data.get('name', '') }}" placeholder="CA Rajesh Sharma" required autofocus>
+            </div>
+
+            <div class="form-group">
+                <label for="mobile">Mobile Number</label>
+                <input type="tel" id="mobile" name="mobile" value="{{ form_data.get('mobile', '') }}" placeholder="+91 98765 43210" required>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label for="email">Work Email</label>
+            <input type="email" id="email" name="email" value="{{ form_data.get('email', '') }}" placeholder="rajesh@sharmaca.in" required>
+        </div>
+
+        <div class="form-group">
+            <label for="firm_name">Firm Name</label>
+            <input type="text" id="firm_name" name="firm_name" value="{{ form_data.get('firm_name', '') }}" placeholder="Sharma & Associates, Chartered Accountants" required>
+        </div>
+
+        <div class="form-group">
+            <label for="address">Firm Address</label>
+            <textarea id="address" name="address" rows="2" placeholder="402 Commerce House, MG Road, Mumbai 400001" required>{{ form_data.get('address', '') }}</textarea>
+        </div>
+
+        <div class="form-group">
+            <label for="password">Password</label>
+            <input type="password"
+                   id="password"
+                   name="password"
+                   placeholder="Min 6 chars, 1 capital letter, 1 number"
+                   data-password-input
+                   required>
+            <ul class="password-rules" data-password-rules>
+                <li data-rule="length">At least 6 characters</li>
+                <li data-rule="upper">At least 1 capital letter (A-Z)</li>
+                <li data-rule="digit">At least 1 number (0-9)</li>
+            </ul>
+            <p class="field-error" data-password-error hidden></p>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block">Create Firm &amp; Start 14-Day Trial</button>
+    </form>
+
+    <div class="auth-footer">
+        <span class="muted">Already registered?</span>
+        <a href="{{ url_for('login') }}">Log in here</a>
+    </div>
+</section>
+{% endblock %}

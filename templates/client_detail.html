@@ -1,0 +1,500 @@
+{% extends "base.html" %}
+{% block title %}{{ client.name }} Workspace{% endblock %}
+
+{% block content %}
+<div class="breadcrumb-row">
+    <a href="{{ url_for('dashboard') }}" class="back-link">&larr; Back to Dashboard</a>
+</div>
+
+<section class="card section-block client-header-card">
+    <div class="client-header-main">
+        <div>
+            <h1>{{ client.name }}</h1>
+            <div class="client-identifiers">
+                <span><span class="muted">GSTIN:</span> <code class="mono">{{ client.gstin or 'Not provided' }}</code></span>
+                <span><span class="muted">PAN:</span> <code class="mono">{{ client.pan or 'Not provided' }}</code></span>
+                <span class="muted small-text">Added {{ client.created_at.strftime('%d %b %Y') }}</span>
+            </div>
+        </div>
+
+        <div class="client-header-status">
+            <label for="workspace-client-status" class="meta-label-dark">Client Status</label>
+            <form action="{{ url_for('update_client_status', client_id=client.id) }}" method="post" class="status-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="source" value="workspace">
+                <select id="workspace-client-status"
+                        name="status"
+                        class="status-select status-{{ client.status | lower | replace(' ', '-') }}"
+                        data-client-id="{{ client.id }}"
+                        data-source="workspace">
+                    {% for st in client_statuses %}
+                    <option value="{{ st }}" {% if client.status == st %}selected{% endif %}>{{ st }}</option>
+                    {% endfor %}
+                </select>
+                <noscript>
+                    <button type="submit" class="btn btn-secondary btn-sm">Update</button>
+                </noscript>
+            </form>
+        </div>
+    </div>
+</section>
+
+{% if totals.expiring > 0 %}
+<div class="flash-alert flash-warning section-block">
+    <span><strong>25-Day Download Alert:</strong> {{ totals.expiring }} file{{ '' if totals.expiring == 1 else 's' }} in this view {{ 'is' if totals.expiring == 1 else 'are' }} 25+ days old and will be auto-purged at 30 days. Download your Full ZIP Bundle below.</span>
+</div>
+{% endif %}
+
+<section class="card section-block">
+    <div class="card-header">
+        <div>
+            <h2>Upload &amp; Auto-Sort Documents</h2>
+            <p class="muted small-text">Supports PDF, PNG, JPG, JPEG, WEBP, CSV, TXT, and XLSX. Each file uses 1 page from your firm quota ({{ current_firm.pages_used }} / {{ "{:,}".format(current_firm.page_quota) }} used).</p>
+        </div>
+    </div>
+
+    <form action="{{ url_for('upload_client_documents', client_id=client.id) }}" method="post" enctype="multipart/form-data" class="upload-form" data-upload-form>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="upload-grid">
+            <div class="form-group">
+                <label for="batch_month">Batch Month</label>
+                <input type="month"
+                       id="batch_month"
+                       name="batch_month"
+                       value="{{ current_month if selected_month == 'all' else selected_month }}"
+                       required>
+            </div>
+
+            <div class="form-group">
+                <label for="upload_tag">Category Tag</label>
+                <select id="upload_tag" name="upload_tag" required>
+                    {% for tag in upload_tags %}
+                    <option value="{{ tag }}">{{ tag }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label for="upload_files">Select Files (Multiple allowed)</label>
+                <input type="file"
+                       id="upload_files"
+                       name="files"
+                       multiple
+                       accept=".pdf,.jpg,.jpeg,.png,.webp,.csv,.txt,.xlsx"
+                       data-upload-input
+                       required>
+            </div>
+        </div>
+
+        <div class="upload-preview-box" data-upload-preview hidden>
+            <div class="upload-preview-header">
+                <strong data-upload-summary>0 files selected</strong>
+                <button type="button" class="btn btn-ghost btn-sm" data-upload-clear>Clear All</button>
+            </div>
+            <ul class="upload-preview-list" data-upload-list></ul>
+        </div>
+
+        <div class="upload-actions">
+            <span class="muted small-text"><strong>Auto-Detect (Mixed Batch)</strong> classifies files automatically and flags uncertain, duplicate, or wrong-month rows.</span>
+            <button type="submit" class="btn btn-primary" data-upload-submit>Confirm &amp; Upload</button>
+        </div>
+    </form>
+</section>
+
+<section class="stats-grid" aria-label="Month summary totals">
+    <div class="stat-card">
+        <span class="stat-label">Active Files ({{ period_label }})</span>
+        <strong class="stat-value">{{ totals.active_count }} <span class="muted small-text">/ {{ totals.count }}</span></strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Taxable Total</span>
+        <strong class="stat-value">&#8377;{{ "{:,.2f}".format(totals.taxable) }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Tax Total</span>
+        <strong class="stat-value">&#8377;{{ "{:,.2f}".format(totals.tax) }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Grand Total</span>
+        <strong class="stat-value text-ok">&#8377;{{ "{:,.2f}".format(totals.total) }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Flagged Rows</span>
+        <strong class="stat-value {% if totals.flagged > 0 %}text-warn{% else %}text-muted{% endif %}">{{ totals.flagged }}</strong>
+    </div>
+</section>
+
+<section class="card section-block export-bar">
+    <div>
+        <h2>Exports &amp; Deliverables ({{ period_label }})</h2>
+        <p class="muted small-text">Includes separate summary rows for every default &amp; custom firm category.</p>
+    </div>
+    <div class="export-buttons">
+        <a href="{{ url_for('export_client_data', client_id=client.id, export_type='excel', month=selected_month) }}" class="btn btn-secondary btn-sm">Excel (.xlsx)</a>
+        <a href="{{ url_for('export_client_data', client_id=client.id, export_type='csv', month=selected_month) }}" class="btn btn-secondary btn-sm">Tally / Zoho (.csv)</a>
+        <a href="{{ url_for('export_client_data', client_id=client.id, export_type='report', month=selected_month) }}" class="btn btn-secondary btn-sm">Summary Report (.txt)</a>
+        <a href="{{ url_for('export_client_data', client_id=client.id, export_type='zip', month=selected_month) }}" class="btn btn-primary btn-sm">Full Bundle (.zip)</a>
+    </div>
+</section>
+
+<section class="card section-block">
+    <div class="toolbar">
+        <div>
+            <h2>Uploaded &amp; Extracted Documents</h2>
+            <p class="muted small-text">
+                Edit extracted fields inline and click <strong>Save</strong> on a row to update guardrails and totals.
+            </p>
+        </div>
+
+        <div class="filter-pills" role="group" aria-label="Filter uploaded files by month">
+            {% for m in available_months %}
+            <a href="{{ url_for('client_detail', client_id=client.id, month=m, nolog=1) }}"
+               class="filter-pill {% if selected_month == m %}active{% endif %}">
+                {{ m }}
+            </a>
+            {% endfor %}
+            <a href="{{ url_for('client_detail', client_id=client.id, month='all', nolog=1) }}"
+               class="filter-pill {% if selected_month == 'all' %}active{% endif %}">
+                All Months
+            </a>
+        </div>
+    </div>
+
+    {% if documents %}
+    <div class="bulk-toolbar">
+        <div class="action-cell">
+            <form action="{{ url_for('reextract_client_documents', client_id=client.id) }}"
+                  method="post"
+                  class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="month" value="{{ selected_month }}">
+                <button type="submit" class="btn btn-secondary btn-sm">Re-Extract Unclear / All</button>
+            </form>
+        </div>
+        <div class="action-cell">
+            <span class="muted small-text" id="selected-count-label">0 selected</span>
+            <form id="bulk-delete-form"
+                  action="{{ url_for('bulk_delete_documents', client_id=client.id) }}"
+                  method="post"
+                  class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="month" value="{{ selected_month }}">
+                <button type="submit" id="delete-selected-btn" class="btn btn-danger-ghost btn-sm" disabled>
+                    Delete Selected
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <div class="table-wrap">
+        <table class="data-table workspace-table">
+            <thead>
+                <tr>
+                    <th>File &amp; Flags</th>
+                    <th>Doc Date</th>
+                    <th>Doc Number</th>
+                    <th>Party / Description</th>
+                    <th>Taxable</th>
+                    <th>Tax</th>
+                    <th>Total</th>
+                    <th>Category</th>
+                    <th>Status</th>
+                    <th class="text-right">Action</th>
+                    <th class="text-right checkbox-col">
+                        <label class="select-all-label" for="selectAllDocs">
+                            <span>Select All</span>
+                            <input type="checkbox" id="selectAllDocs" aria-label="Select all documents">
+                        </label>
+                    </th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for doc in documents %}
+                <tr class="{% if doc.is_duplicate or doc.is_wrong_month %}row-flagged{% endif %}">
+                    <td>
+                        <div class="doc-file-cell">
+                            <strong>{{ doc.original_filename }}</strong>
+                            <div class="muted small-text">
+                                <code class="mono">{{ doc.batch_month }}</code>
+                                &bull; {{ doc.upload_tag }}
+                            </div>
+                            {% if doc.is_duplicate or doc.is_wrong_month or doc.needs_review_flag or doc.is_expiring_soon %}
+                            <div class="flag-badges" title="{{ doc.flag_reason }}">
+                                {% if doc.is_duplicate %}
+                                <span class="badge badge-danger">Duplicate</span>
+                                {% endif %}
+                                {% if doc.is_wrong_month %}
+                                <span class="badge badge-warn">Wrong Month</span>
+                                {% endif %}
+                                {% if doc.needs_review_flag %}
+                                <span class="badge badge-info">Needs Check</span>
+                                {% endif %}
+                                {% if doc.is_expiring_soon %}
+                                <span class="badge badge-warn">Purges in {{ doc.days_until_purge }}d</span>
+                                {% endif %}
+                            </div>
+                            {% endif %}
+                        </div>
+                    </td>
+                    <td>
+                        <input type="date"
+                               form="doc-form-{{ doc.id }}"
+                               name="doc_date"
+                               value="{{ doc.doc_date or '' }}"
+                               class="table-input table-input-date"
+                               aria-label="Document date for {{ doc.original_filename }}">
+                    </td>
+                    <td>
+                        <input type="text"
+                               form="doc-form-{{ doc.id }}"
+                               name="doc_number"
+                               value="{{ doc.doc_number or '' }}"
+                               placeholder="Doc / Ref #"
+                               class="table-input table-input-sm"
+                               aria-label="Document number for {{ doc.original_filename }}">
+                    </td>
+                    <td>
+                        <input type="text"
+                               form="doc-form-{{ doc.id }}"
+                               name="party_name"
+                               value="{{ doc.party_name or '' }}"
+                               placeholder="Party / Description"
+                               class="table-input table-input-md"
+                               aria-label="Party name for {{ doc.original_filename }}">
+                    </td>
+                    <td>
+                        <input type="number"
+                               step="0.01"
+                               min="0"
+                               form="doc-form-{{ doc.id }}"
+                               name="taxable_amount"
+                               value="{{ '%.2f' | format(doc.taxable_amount or 0) }}"
+                               class="table-input table-input-num"
+                               aria-label="Taxable amount for {{ doc.original_filename }}">
+                    </td>
+                    <td>
+                        <input type="number"
+                               step="0.01"
+                               min="0"
+                               form="doc-form-{{ doc.id }}"
+                               name="tax_amount"
+                               value="{{ '%.2f' | format(doc.tax_amount or 0) }}"
+                               class="table-input table-input-num"
+                               aria-label="Tax amount for {{ doc.original_filename }}">
+                    </td>
+                    <td>
+                        <input type="number"
+                               step="0.01"
+                               min="0"
+                               form="doc-form-{{ doc.id }}"
+                               name="total_amount"
+                               value="{{ '%.2f' | format(doc.total_amount or 0) }}"
+                               class="table-input table-input-num"
+                               aria-label="Total amount for {{ doc.original_filename }}">
+                    </td>
+                    <td>
+                        <select form="doc-form-{{ doc.id }}"
+                                name="assigned_category"
+                                class="doc-category-select"
+                                aria-label="Assigned category for {{ doc.original_filename }}">
+                            {% for cat in assignable_categories %}
+                            <option value="{{ cat }}" {% if doc.assigned_category == cat %}selected{% endif %}>{{ cat }}</option>
+                            {% endfor %}
+                        </select>
+                    </td>
+                    <td>
+                        <select form="doc-form-{{ doc.id }}"
+                                name="status"
+                                class="doc-status-select doc-status-{{ doc.status | lower | replace(' ', '-') }}"
+                                aria-label="Status for {{ doc.original_filename }}">
+                            {% for st in document_statuses %}
+                            <option value="{{ st }}" {% if doc.status == st %}selected{% endif %}>{{ st }}</option>
+                            {% endfor %}
+                        </select>
+                    </td>
+                    <td class="text-right action-cell">
+                        <form id="doc-form-{{ doc.id }}"
+                              action="{{ url_for('update_document_row', client_id=client.id, doc_id=doc.id) }}"
+                              method="post"
+                              class="inline-form">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="month" value="{{ selected_month }}">
+                            <button type="submit" class="btn btn-primary btn-sm doc-save-btn">Save</button>
+                        </form>
+                        <form id="doc-delete-{{ doc.id }}"
+                              action="{{ url_for('delete_document', client_id=client.id, doc_id=doc.id) }}"
+                              method="post"
+                              class="inline-form">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="month" value="{{ selected_month }}">
+                            <button type="submit"
+                                    class="btn btn-danger-ghost btn-sm"
+                                    data-confirm="Delete '{{ doc.original_filename }}'?">
+                                Delete
+                            </button>
+                        </form>
+                    </td>
+                    <td class="text-right checkbox-col">
+                        <input type="checkbox"
+                               class="doc-select-checkbox"
+                               form="bulk-delete-form"
+                               name="doc_ids"
+                               value="{{ doc.id }}"
+                               aria-label="Select {{ doc.original_filename }}">
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="empty-state">
+        <h3>No files uploaded {% if selected_month == 'all' %}yet{% else %}for {{ selected_month }}{% endif %}</h3>
+        <p class="muted">Use the upload form above to attach PDF, image, TXT, CSV, or Excel files for {{ client.name }}.</p>
+    </div>
+    {% endif %}
+</section>
+
+<div class="two-col-grid" id="bank-crosscheck">
+    <section class="card">
+        <div class="card-header">
+            <div>
+                <h2>Bank Cross-Check ({{ period_label }})</h2>
+                <p class="muted small-text">Compares Bank Statements entries against Sales Invoices &amp; Purchase Bills.</p>
+            </div>
+            <form action="{{ url_for('run_client_crosscheck', client_id=client.id) }}" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="month" value="{{ selected_month }}">
+                <button type="submit" class="btn btn-secondary btn-sm">Run Cross-Check</button>
+            </form>
+        </div>
+
+        <div class="crosscheck-stats">
+            <span class="badge badge-ok">Matched: {{ reconciliation.matched | length }}</span>
+            <span class="badge badge-warn">Unmatched Bills: {{ reconciliation.unmatched_bills | length }}</span>
+            <span class="badge badge-danger">Unmatched Bank Entries: {{ reconciliation.unmatched_bank_entries | length }}</span>
+        </div>
+
+        {% if reconciliation.matched %}
+        <h3 class="subhead">Matched Entries</h3>
+        <ul class="recon-list">
+            {% for m in reconciliation.matched %}
+            <li class="recon-item recon-ok">
+                <strong>{{ m.bill.doc_number or m.bill.original_filename }}</strong>
+                <span>&#8377;{{ "{:,.2f}".format(m.bill.total_amount or 0) }} &mdash; {{ m.reason }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+
+        {% if reconciliation.unmatched_bank_entries %}
+        <h3 class="subhead">Unmatched Bank Entries (Missing Bills)</h3>
+        <ul class="recon-list">
+            {% for entry in reconciliation.unmatched_bank_entries %}
+            <li class="recon-item recon-danger">
+                <strong>{{ entry.date or 'Date N/A' }} &bull; &#8377;{{ "{:,.2f}".format(entry.amount) }}</strong>
+                <span class="muted small-text">{{ entry.description }} {% if entry.ref %}(Ref: {{ entry.ref }}){% endif %}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+
+        {% if reconciliation.unmatched_bills %}
+        <h3 class="subhead">Unmatched Invoices / Bills</h3>
+        <ul class="recon-list">
+            {% for bill in reconciliation.unmatched_bills %}
+            <li class="recon-item recon-warn">
+                <strong>{{ bill.doc_number or bill.original_filename }} ({{ bill.assigned_category }})</strong>
+                <span class="muted small-text">{{ bill.party_name or 'Party N/A' }} &bull; &#8377;{{ "{:,.2f}".format(bill.total_amount or 0) }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+
+        {% if not reconciliation.matched and not reconciliation.unmatched_bank_entries and not reconciliation.unmatched_bills %}
+        <p class="muted small-text">Upload Sales Invoices, Purchase Bills, and a Bank Statement for {{ period_label }} to see cross-check results.</p>
+        {% endif %}
+    </section>
+
+    <section class="card">
+        <div class="card-header">
+            <div>
+                <h2>Missing-Bill Follow-Up Note</h2>
+                <p class="muted small-text">Ready-to-send client message listing missing bills and flagged rows.</p>
+            </div>
+            <div class="action-cell">
+                <button type="button" class="btn btn-secondary btn-sm" data-copy-target="followup-note-text">Copy Note</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-download-target="followup-note-text" data-download-name="{{ client.name | replace(' ', '_') }}_{{ selected_month }}_followup.txt">Download .txt</button>
+            </div>
+        </div>
+
+        <textarea id="followup-note-text" class="followup-textarea" rows="11" readonly>{{ reconciliation.followup_note }}</textarea>
+    </section>
+</div>
+
+<section class="card section-block" id="upload-links">
+    <div class="card-header">
+        <div>
+            <h2>Client Direct Upload Links</h2>
+            <p class="muted small-text">Share a secure link so {{ client.name }} can upload files directly without needing a staff login.</p>
+        </div>
+    </div>
+
+    <form action="{{ url_for('create_upload_link', client_id=client.id) }}" method="post" class="link-create-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-group">
+            <label for="link-month">Target Month</label>
+            <input type="month" id="link-month" name="batch_month" value="{{ current_month if selected_month == 'all' else selected_month }}" required>
+        </div>
+        <div class="form-group">
+            <label for="link-tag">Default Upload Tag</label>
+            <select id="link-tag" name="default_tag">
+                {% for tag in upload_tags %}
+                <option value="{{ tag }}">{{ tag }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <button type="submit" class="btn btn-primary">Generate Upload Link</button>
+    </form>
+
+    {% if active_links %}
+    <div class="table-wrap">
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>Shareable URL</th>
+                    <th>Month</th>
+                    <th>Default Tag</th>
+                    <th>Created</th>
+                    <th class="text-right">Action</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for link in active_links %}
+                {% set full_link_url = url_for('public_upload_link', token=link.token, _external=True) %}
+                <tr>
+                    <td>
+                        <code class="mono">{{ full_link_url }}</code>
+                    </td>
+                    <td><code class="mono">{{ link.batch_month }}</code></td>
+                    <td>{{ link.default_tag }}</td>
+                    <td class="muted small-text">{{ link.created_at.strftime('%d %b %Y') }}</td>
+                    <td class="text-right action-cell">
+                        <button type="button" class="btn btn-secondary btn-sm" data-copy-text="{{ full_link_url }}">Copy Link</button>
+                        <a href="{{ url_for('public_upload_link', token=link.token) }}" target="_blank" class="btn btn-ghost btn-sm">Open</a>
+                        <form action="{{ url_for('revoke_upload_link', client_id=client.id, link_id=link.id) }}" method="post" class="inline-form">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="month" value="{{ selected_month }}">
+                            <button type="submit" class="btn btn-danger-ghost btn-sm">Revoke</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p class="muted small-text">No active upload links for {{ client.name }} yet.</p>
+    {% endif %}
+</section>
+{% endblock %}

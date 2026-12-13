@@ -1,0 +1,275 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+
+{% block content %}
+<section class="page-header">
+    <div>
+        <h1>Client Dashboard</h1>
+        <p class="muted">Track monthly client bookkeeping status for {{ current_firm.firm_name }}</p>
+    </div>
+    <button type="button" class="btn btn-primary" data-modal-open="add-client-modal">+ Add Client</button>
+</section>
+
+{% if expiring_docs_count > 0 %}
+<div class="flash-alert flash-warning section-block">
+    <span><strong>25-Day Download Alert:</strong> {{ expiring_docs_count }} uploaded file{{ '' if expiring_docs_count == 1 else 's' }} {{ 'is' if expiring_docs_count == 1 else 'are' }} 25+ days old and will auto-purge at 30 days. Open the client workspace to download your ZIP/Excel export bundle.</span>
+</div>
+{% endif %}
+
+<section class="stats-grid" aria-label="Client summary">
+    <div class="stat-card">
+        <span class="stat-label">Active Clients</span>
+        <strong class="stat-value">{{ stats.total_active }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">In Progress</span>
+        <strong class="stat-value text-info">{{ stats.in_progress }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Needs Review</span>
+        <strong class="stat-value text-warn">{{ stats.needs_review }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Completed</span>
+        <strong class="stat-value text-ok">{{ stats.completed }}</strong>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Recently Deleted</span>
+        <strong class="stat-value text-muted">{{ stats.deleted }}</strong>
+    </div>
+</section>
+
+<div class="dashboard-layout">
+    <section class="card main-panel">
+        <div class="panel-tabs">
+            <a href="{{ url_for('dashboard', tab='active', filter=selected_filter, q=search_query) }}"
+               class="tab-link {% if active_tab != 'deleted' %}active{% endif %}">
+                Active Clients
+                <span class="count-pill">{{ stats.total_active }}</span>
+            </a>
+            <a href="{{ url_for('dashboard', tab='deleted') }}"
+               class="tab-link {% if active_tab == 'deleted' %}active{% endif %}">
+                Recently Deleted
+                <span class="count-pill">{{ stats.deleted }}</span>
+            </a>
+        </div>
+
+        {% if active_tab != 'deleted' %}
+        <div class="toolbar">
+            <div class="filter-pills" role="group" aria-label="Client filters">
+                <a href="{{ url_for('dashboard', tab='active', filter='month_all', q=search_query) }}"
+                   class="filter-pill {% if selected_filter == 'month_all' %}active{% endif %}">
+                    This Month (All)
+                </a>
+                <a href="{{ url_for('dashboard', tab='active', filter='month_pending', q=search_query) }}"
+                   class="filter-pill {% if selected_filter == 'month_pending' %}active{% endif %}">
+                    Pending This Month
+                </a>
+                <a href="{{ url_for('dashboard', tab='active', filter='all', q=search_query) }}"
+                   class="filter-pill {% if selected_filter == 'all' %}active{% endif %}">
+                    All Active
+                </a>
+                <a href="{{ url_for('dashboard', tab='active', filter='all_pending', q=search_query) }}"
+                   class="filter-pill {% if selected_filter == 'all_pending' %}active{% endif %}">
+                    All Pending
+                </a>
+            </div>
+
+            <form action="{{ url_for('dashboard') }}" method="get" class="search-form">
+                <input type="hidden" name="tab" value="active">
+                <input type="hidden" name="filter" value="{{ selected_filter }}">
+                <input type="search" name="q" value="{{ search_query }}" placeholder="Search name, GSTIN, PAN...">
+                <button type="submit" class="btn btn-secondary btn-sm">Search</button>
+                {% if search_query %}
+                <a href="{{ url_for('dashboard', tab='active', filter=selected_filter) }}" class="btn btn-ghost btn-sm">Clear</a>
+                {% endif %}
+            </form>
+        </div>
+
+        {% if active_clients %}
+        <div class="table-wrap">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Client Name</th>
+                        <th>GSTIN</th>
+                        <th>PAN</th>
+                        <th>Added</th>
+                        <th>Status</th>
+                        <th class="text-right">Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for client in active_clients %}
+                    <tr class="clickable-row" data-href="{{ url_for('client_detail', client_id=client.id) }}">
+                        <td>
+                            <a href="{{ url_for('client_detail', client_id=client.id) }}" class="client-link">
+                                <strong class="client-name">{{ client.name }}</strong>
+                            </a>
+                            {% if client.id in expiring_client_ids %}
+                            <span class="badge badge-warn">25d Purge Alert</span>
+                            {% endif %}
+                        </td>
+                        <td><code class="mono">{{ client.gstin or '—' }}</code></td>
+                        <td><code class="mono">{{ client.pan or '—' }}</code></td>
+                        <td class="muted">{{ client.created_at.strftime('%d %b %Y') }}</td>
+                        <td>
+                            <form action="{{ url_for('update_client_status', client_id=client.id) }}" method="post" class="status-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <input type="hidden" name="filter" value="{{ selected_filter }}">
+                                <select name="status"
+                                        class="status-select status-{{ client.status | lower | replace(' ', '-') }}"
+                                        data-client-id="{{ client.id }}"
+                                        aria-label="Status for {{ client.name }}">
+                                    {% for st in client_statuses %}
+                                    <option value="{{ st }}" {% if client.status == st %}selected{% endif %}>{{ st }}</option>
+                                    {% endfor %}
+                                </select>
+                                <noscript>
+                                    <button type="submit" class="btn btn-ghost btn-sm">Save</button>
+                                </noscript>
+                            </form>
+                        </td>
+                        <td class="text-right action-cell">
+                            <a href="{{ url_for('client_detail', client_id=client.id) }}" class="btn btn-secondary btn-sm">Open</a>
+                            <form action="{{ url_for('soft_delete_client', client_id=client.id) }}" method="post" class="inline-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit"
+                                        class="btn btn-danger-ghost btn-sm"
+                                        data-confirm="Move '{{ client.name }}' to Recently Deleted? You can restore it within 29 days.">
+                                    Delete
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="empty-state">
+            <h3>No clients match this view</h3>
+            <p class="muted">
+                {% if search_query %}
+                Try clearing your search query or switching to "All Active".
+                {% else %}
+                Click <strong>+ Add Client</strong> to onboard your first client for {{ current_firm.firm_name }}.
+                {% endif %}
+            </p>
+        </div>
+        {% endif %}
+
+        {% else %}
+        <div class="toolbar">
+            <p class="muted">Clients moved to trash remain recoverable for <strong>29 days</strong> before permanent expiration.</p>
+        </div>
+
+        {% if deleted_clients %}
+        <div class="table-wrap">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Client Name</th>
+                        <th>GSTIN / PAN</th>
+                        <th>Deleted On</th>
+                        <th>Restore Window</th>
+                        <th class="text-right">Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for client in deleted_clients %}
+                    <tr>
+                        <td><strong>{{ client.name }}</strong></td>
+                        <td>
+                            <code class="mono">{{ client.gstin or '—' }}</code>
+                            <span class="muted">/</span>
+                            <code class="mono">{{ client.pan or '—' }}</code>
+                        </td>
+                        <td class="muted">{{ client.deleted_at.strftime('%d %b %Y, %H:%M') }} UTC</td>
+                        <td>
+                            <span class="badge badge-warn">{{ client.days_left_to_restore }} days left</span>
+                        </td>
+                        <td class="text-right">
+                            <form action="{{ url_for('restore_client', client_id=client.id) }}" method="post" class="inline-form">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit" class="btn btn-secondary btn-sm">Restore</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="empty-state">
+            <h3>Recently Deleted is empty</h3>
+            <p class="muted">Soft-deleted clients will appear here for 29 days.</p>
+        </div>
+        {% endif %}
+        {% endif %}
+    </section>
+
+    <aside class="card activity-panel">
+        <div class="card-header">
+            <h2>Activity Log</h2>
+            <span class="muted small-text">Recent firm actions</span>
+        </div>
+
+        {% if recent_activities %}
+        <ul class="activity-list">
+            {% for log in recent_activities %}
+            <li class="activity-item">
+                <div class="activity-dot"></div>
+                <div class="activity-body">
+                    <p class="activity-text">{{ log.action_text }}</p>
+                    <span class="activity-time">{{ log.created_at.strftime('%d %b %Y, %H:%M') }} UTC</span>
+                </div>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="muted">No activity recorded yet.</p>
+        {% endif %}
+    </aside>
+</div>
+
+<!-- Add Client Modal -->
+<div id="add-client-modal" class="modal" hidden aria-hidden="true" role="dialog" aria-labelledby="add-client-title">
+    <div class="modal-backdrop" data-modal-close></div>
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h2 id="add-client-title">Add New Client</h2>
+            <button type="button" class="modal-close" data-modal-close aria-label="Close modal">&times;</button>
+        </div>
+        <form action="{{ url_for('add_client') }}" method="post" class="stack-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-group">
+                <label for="client-name">Client / Business Name</label>
+                <input type="text" id="client-name" name="name" placeholder="Apex Traders Pvt Ltd" required>
+            </div>
+            <div class="form-grid-2">
+                <div class="form-group">
+                    <label for="client-gstin">GSTIN <span class="muted">(optional)</span></label>
+                    <input type="text" id="client-gstin" name="gstin" maxlength="15" placeholder="27AABCU9603R1ZM" class="uppercase-input">
+                </div>
+                <div class="form-group">
+                    <label for="client-pan">PAN <span class="muted">(optional)</span></label>
+                    <input type="text" id="client-pan" name="pan" maxlength="10" placeholder="AABCU9603R" class="uppercase-input">
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="client-status">Initial Status</label>
+                <select id="client-status" name="status">
+                    {% for st in client_statuses %}
+                    <option value="{{ st }}">{{ st }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-ghost" data-modal-close>Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Client</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}

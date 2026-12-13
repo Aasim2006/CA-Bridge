@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
+    <title>{% block title %}CA Bridge{% endblock %} | Pre-Accounting Workspace</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    {% if current_user and current_firm %}
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="topbar-left">
+                <a href="{{ url_for('dashboard') }}" class="brand">
+                    <span class="brand-mark">CA</span>
+                    <span class="brand-text">CA Bridge</span>
+                </a>
+                <nav class="main-nav" aria-label="Primary navigation">
+                    <a href="{{ url_for('dashboard') }}" class="nav-link {% if request.endpoint == 'dashboard' %}active{% endif %}">Dashboard</a>
+                    <a href="{{ url_for('team') }}" class="nav-link {% if request.endpoint == 'team' %}active{% endif %}">Team</a>
+                    <a href="{{ url_for('settings') }}" class="nav-link {% if request.endpoint == 'settings' %}active{% endif %}">Settings</a>
+                </nav>
+            </div>
+
+            <div class="topbar-meta">
+                <div class="firm-pill" title="{{ current_firm.address }}">
+                    <span class="meta-label">Firm</span>
+                    <strong class="firm-name">{{ current_firm.firm_name }}</strong>
+                    <span class="plan-badge plan-{{ current_firm.plan_tier }}">{{ current_firm.plan_label }}</span>
+                </div>
+
+                <div class="quota-pill" title="Monthly page quota usage">
+                    <div class="quota-header">
+                        <span class="meta-label">Pages</span>
+                        <span class="quota-numbers">{{ current_firm.pages_used }} / {{ "{:,}".format(current_firm.page_quota) }}</span>
+                    </div>
+                    <div class="quota-track">
+                        <div class="quota-fill" style="width: {{ current_firm.quota_percent }}%;"></div>
+                    </div>
+                </div>
+
+                {% if current_firm.plan_tier == 'trial' %}
+                <div class="trial-pill">
+                    <span class="meta-label">Trial</span>
+                    <strong>{{ current_firm.trial_days_remaining }} day{{ '' if current_firm.trial_days_remaining == 1 else 's' }} left</strong>
+                </div>
+                {% endif %}
+
+                <div class="clock-pill" aria-live="polite">
+                    <span class="meta-label">Live Time</span>
+                    <span id="live-clock" class="clock-text">--:--:--</span>
+                </div>
+
+                <div class="user-menu">
+                    <div class="user-info">
+                        <span class="user-name">{{ current_user.name }}</span>
+                        <span class="role-badge role-{{ current_user.role }}">{{ current_user.role | title }}</span>
+                    </div>
+                    <form action="{{ url_for('logout') }}" method="post">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-ghost btn-sm">Logout</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </header>
+    {% endif %}
+
+    <main class="{% if current_user %}page-container{% else %}auth-container{% endif %}">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+            <div class="flash-stack" role="status" aria-live="polite">
+                {% for category, message in messages %}
+                <div class="flash-alert flash-{{ category }}">
+                    <span>{{ message }}</span>
+                    <button type="button" class="flash-close" aria-label="Dismiss message">&times;</button>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        {% endwith %}
+
+        {% block content %}{% endblock %}
+    </main>
+
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
