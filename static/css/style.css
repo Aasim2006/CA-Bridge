@@ -149,6 +149,25 @@ h2 {
     margin: 0 auto 0.75rem;
 }
 
+.brand-logo {
+    display: block;
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: #ffffff;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+
+.brand-logo-auth {
+    width: auto;
+    max-width: 210px;
+    height: auto;
+    max-height: 112px;
+    border-radius: 10px;
+    margin: 0 auto 0.85rem;
+}
+
 .main-nav {
     display: flex;
     align-items: center;

@@ -4,7 +4,7 @@
 {% block content %}
 <section class="auth-card auth-card-wide">
     <div class="auth-header">
-        <div class="brand-mark brand-mark-lg">CA</div>
+        <img src="{{ url_for('static', filename='ca-bridge-logo.png') }}" alt="CA Bridge" class="brand-logo brand-logo-auth">
         <h1>Direct Document Upload</h1>
         <p class="muted">
             <strong>{{ firm.firm_name }}</strong> &bull; Client: <strong>{{ client.name }}</strong>
