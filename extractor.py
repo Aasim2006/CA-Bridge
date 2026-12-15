@@ -1,6 +1,7 @@
 import csv
 from datetime import datetime
 import io
+import logging
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -9,51 +10,65 @@ import zipfile
 from models import Document
 from storage import materialize_temp_file
 
-ISO_DATE_RE = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
-DMY_DATE_RE = re.compile(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b")
+logger = logging.getLogger(__name__)
+
+ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})(?!\d)")
+DMY_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{2,4})(?!\d)")
 TEXT_DATE_RE = re.compile(
-    r"\b(\d{1,2})[-\s]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-\s,]+(\d{2,4})\b",
+    r"(?<!\d)(\d{1,2})(?:st|nd|rd|th)?[-\s,]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-\s,]+(\d{2,4})(?!\d)",
+    re.IGNORECASE,
+)
+MONTH_FIRST_DATE_RE = re.compile(
+    r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-\s.]+(\d{1,2})(?:st|nd|rd|th)?[,.\s]+(\d{2,4})(?!\d)",
     re.IGNORECASE,
 )
 
 DOC_NUM_PATTERNS = (
     re.compile(
-        r"(?:invoice|bill|payment|voucher|receipt|utr|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#?\-]\s*([A-Z0-9][A-Z0-9\-\/]{1,28})",
+        r"(?:tax\s*invoice|invoice|bill|payment|voucher|receipt|memo|challan|order|doc(?:ument)?|utr|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#\-]\s*([A-Z0-9][A-Z0-9\-_\/]{1,28})",
         re.IGNORECASE,
     ),
-    re.compile(r"\bB\.?\s*No\.?\s*[:.\-]?\s*([A-Z0-9][A-Z0-9\-\/]{1,20})", re.IGNORECASE),
-    re.compile(r"(?:^|\s)No\.?\s*[:#\-]\s*([A-Z0-9][A-Z0-9\-\/]{1,24})", re.IGNORECASE),
-    re.compile(r"\b((?:INV|BILL|SI|PB|PY|REF|UTR)[A-Z0-9\-_\/]{1,18})\b", re.IGNORECASE),
+    re.compile(
+        r"(?:invoice|bill|payment|voucher|receipt|memo|challan|order|doc(?:ument)?|ref(?:erence)?)\s+(?:no\.?|number)\s*\.?\s*([A-Z0-9][A-Z0-9\-_\/]{1,28})",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bB\.?\s*No\.?\s*[:.\-]?\s*([A-Z0-9][A-Z0-9\-_\/]{1,20})", re.IGNORECASE),
+    re.compile(r"(?:^|\s)(?:No\.?|#)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-_\/]{1,24})", re.IGNORECASE),
+    re.compile(r"\b((?:INV|BILL|REC|SI|PB|PY|ORD|REF|UTR)[-_/]?[A-Z0-9\-_\/]{1,18})\b", re.IGNORECASE),
 )
 
 PARTY_LABEL_RE = re.compile(
-    r"^(?:suppl[il]er\s*/?\s*vendor|vendor(?:\s*name)?|supplier(?:\s*name)?|party\s*name|merchant|customer(?:\s*name)?|m/s)\s*[:?\-]*\s*(.*)$",
+    r"^(?:suppl[il]er\s*/?\s*vendor|vendor(?:\s*name)?|supplier(?:\s*name)?|sold\s*by|billed\s*by|issued\s*by|seller(?:\s*name)?|party\s*name|merchant|paid\s*to|payee|customer(?:\s*name)?|from|m/s)\s*[:?\-]*\s*(.*)$",
     re.IGNORECASE,
 )
 
 TAXABLE_RE = re.compile(
-    r"(?:total\s*taxable(?:\s*amount|\s*value)?|taxable(?:\s*amount|\s*value)?|sub\s*total|subtotal|base\s*amount)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+    r"(?:total\s*taxable(?:\s*amount|\s*value)?|taxable(?:\s*amount|\s*value)?|assessable\s*value|sub[\s\-]*total|base\s*amount|goods\s*value|amount\s*before\s*tax|total\s*before\s*tax|net\s*amount)\s*[:\-]?\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
     re.IGNORECASE,
 )
 TAX_COMPONENT_RE = re.compile(
-    r"\b(?:cgst|sgst|igst)(?:\s*@\s*\d+(?:\.\d+)?%?)?\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+    r"\b(?:cgst|sgst|igst|utgst)(?:\s*\(?\s*(?:@\s*)?\d+(?:\.\d+)?%?\s*\)?)?\s*[:\-]?\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
     re.IGNORECASE,
 )
 TAX_FALLBACK_RE = re.compile(
-    r"\b(?:total\s*tax|tax\s*amount|gst\s*amount)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+    r"\b(?:total\s*(?:gst|tax)|gst\s*amount|tax\s*amount|sales\s*tax|gst|vat|tax)\s*(?:\(?\s*(?:@\s*)?\d+(?:\.\d+)?%\s*\)?)?\s*[:\-]\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
     re.IGNORECASE,
 )
 TOTAL_PATTERNS = (
     re.compile(
-        r"(?:grand\s*total|invoice\s*total|net\s*payable|amount\s*payable|amount\s*pa[il]d)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?:grand\s*total|invoice\s*total|bill\s*total|net\s*(?:amount\s*)?payable|amount\s*payable|amount\s*pa[il]d|total\s*payable|final\s*total|balance\s*due|total\s*amount|invoice\s*value)\s*[:\-]?\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:total\s*debits|closing\s*balance)\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?:total\s*debits|closing\s*balance)\s*[:\-]?\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<!taxable\s)(?<!sub\s)(?<!sub)\btotal\s*[:\-]?\s*(?:rs\.?|inr|₹|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?<!taxable\s)(?<!sub\s)(?<!sub-)(?<!sub)(?<!before\s)\btotal\s*[:\-]\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!taxable\s)(?<!sub\s)(?<!sub-)(?<!sub)(?<!before\s)\btotal\s+(?:rs\.?|inr|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)",
         re.IGNORECASE,
     ),
 )
@@ -136,7 +151,7 @@ def _get_rapid_ocr():
 def _parse_float(raw_value):
     if raw_value is None:
         return 0.0
-    cleaned = str(raw_value).replace(",", "").replace("₹", "").strip()
+    cleaned = str(raw_value).replace(",", "").replace("₹", "").replace("$", "").strip()
     cleaned = re.sub(r"^[Rr](?=\d)", "", cleaned)
     match = re.search(r"\d+(?:\.\d+)?", cleaned)
     if not match:
@@ -157,14 +172,25 @@ def _normalize_date(raw_text):
     if not raw_text:
         return ""
     text = str(raw_text).strip()
+    text = re.sub(r"\b2O(\d{2})\b", r"20\1", text)
 
     match = TEXT_DATE_RE.search(text)
     if match:
         day, mon, year = int(match.group(1)), match.group(2)[:3], _normalize_year(int(match.group(3)))
-        try:
-            return datetime.strptime(f"{day} {mon} {year}", "%d %b %Y").strftime("%Y-%m-%d")
-        except ValueError:
-            pass
+        if 2000 <= year <= 2100:
+            try:
+                return datetime.strptime(f"{day} {mon} {year}", "%d %b %Y").strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+
+    match = MONTH_FIRST_DATE_RE.search(text)
+    if match:
+        mon, day, year = match.group(1)[:3], int(match.group(2)), _normalize_year(int(match.group(3)))
+        if 2000 <= year <= 2100:
+            try:
+                return datetime.strptime(f"{day} {mon} {year}", "%d %b %Y").strftime("%Y-%m-%d")
+            except ValueError:
+                pass
 
     match = ISO_DATE_RE.search(text)
     if match:
@@ -177,8 +203,11 @@ def _normalize_date(raw_text):
 
     match = DMY_DATE_RE.search(text)
     if match:
-        day, month, year = int(match.group(1)), int(match.group(2)), _normalize_year(int(match.group(3)))
+        first, second, year = int(match.group(1)), int(match.group(2)), _normalize_year(int(match.group(3)))
         if 2000 <= year <= 2100:
+            day, month = first, second
+            if month > 12 and day <= 12:
+                day, month = second, first
             try:
                 return datetime(year, month, day).strftime("%Y-%m-%d")
             except ValueError:
@@ -303,7 +332,8 @@ def _extract_pdf_text(abs_path):
             text = "\n".join((page.extract_text() or "") for page in reader.pages)
             if text.strip():
                 return text
-        except Exception:
+        except Exception as exc:
+            logger.debug("%s failed on %s: %s", mod_name, abs_path, exc)
             continue
 
     try:
@@ -336,44 +366,64 @@ def _extract_image_text(abs_path):
                 lines = _group_ocr_boxes_into_lines(results)
                 if lines:
                     return "\n".join(lines)
+                logger.info("RapidOCR detected 0 text lines on %s (size=%sx%s)", abs_path, w, h)
             except Exception:
-                pass
+                logger.warning("RapidOCR failed on %s", abs_path, exc_info=True)
 
             try:
                 import pytesseract  # type: ignore
 
                 return pytesseract.image_to_string(img)
-            except Exception:
+            except Exception as exc:
+                logger.debug("Tesseract fallback unavailable/failed on %s: %s", abs_path, exc)
                 return ""
     except Exception:
+        logger.warning("Image preprocessing failed on %s", abs_path, exc_info=True)
         return ""
 
 
 def extract_text_from_file(abs_path, original_filename):
     """Extract readable text from TXT, CSV, XLSX, PDF, or image files with safe fallbacks."""
     ext = os.path.splitext(original_filename)[1].lower()
+    text = ""
     if ext in {".csv", ".txt"}:
         try:
             with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
-                return f.read(512 * 1024)
+                text = f.read(512 * 1024)
         except Exception:
-            return ""
-    if ext == ".xlsx":
-        return _extract_xlsx_text(abs_path)
-    if ext == ".pdf":
-        return _extract_pdf_text(abs_path)
-    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
-        return _extract_image_text(abs_path)
-    return ""
+            text = ""
+    elif ext == ".xlsx":
+        text = _extract_xlsx_text(abs_path)
+    elif ext == ".pdf":
+        text = _extract_pdf_text(abs_path)
+    elif ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        text = _extract_image_text(abs_path)
+
+    compact_snippet = " ".join((text or "").split())[:240]
+    if compact_snippet:
+        logger.info(
+            "OCR/text extract (file=%s, ext=%s, chars=%d, snippet=%r)",
+            original_filename,
+            ext,
+            len(text),
+            compact_snippet,
+        )
+    else:
+        logger.warning("OCR/text extract returned empty text (file=%s, ext=%s)", original_filename, ext)
+    return text
 
 
 def classify_document(original_filename, extracted_text, custom_category_names=None):
     """Heuristically classify an Auto-Detect document and return (category, is_uncertain)."""
-    haystack = f"{original_filename}\n{extracted_text}".lower()
+    raw_text = (extracted_text or "").strip()
+    haystack = f"{original_filename}\n{raw_text}".lower()
 
     for custom_name in custom_category_names or ():
         if custom_name.lower() in haystack:
             return custom_name, False
+
+    if not raw_text:
+        return "Needs Review", True
 
     bank_score = sum(1 for kw in BANK_KEYWORDS if kw in haystack)
     sales_score = sum(1 for kw in SALES_KEYWORDS if kw in haystack)
@@ -490,7 +540,11 @@ def _extract_party_from_lines(lines):
         m = PARTY_LABEL_RE.match(line.strip())
         if m:
             candidate = _clean_party(m.group(1))
-            if candidate and candidate.lower() not in {"cash/self", "name", "[name]", "none"} and not _is_table_header_line(candidate):
+            if (
+                candidate
+                and candidate.lower() not in {"cash/self", "name", "[name]", "none", "n/a"}
+                and not _is_table_header_line(candidate)
+            ):
                 return candidate
             if m.group(1).strip().lower() == "cash/self":
                 break
@@ -499,7 +553,7 @@ def _extract_party_from_lines(lines):
                 if nxt and not _normalize_date(nxt) and not re.match(r"^[\d,().]+$", nxt) and not _is_table_header_line(nxt):
                     return nxt
 
-    for line in lines[:5]:
+    for line in lines[:6]:
         low = line.lower()
         if "statebankofindia" in low:
             return "State Bank of India"
@@ -509,6 +563,10 @@ def _extract_party_from_lines(lines):
     skip_words = {
         "invoice",
         "tax invoice",
+        "retail invoice",
+        "proforma invoice",
+        "original for recipient",
+        "duplicate for transporter",
         "cashmemo",
         "cash memo",
         "newpayment",
@@ -517,14 +575,34 @@ def _extract_party_from_lines(lines):
         "receipt",
         "bill",
     }
-    for line in lines[:4]:
+    for line in lines[:8]:
         clean = _clean_party(line)
         low = clean.lower()
         if len(clean) < 3 or low in skip_words or _is_table_header_line(clean):
             continue
         if clean.startswith("[") or _normalize_date(clean):
             continue
-        if any(tok in low for tok in ("gstin", "gtin", "phone", "email", "address", "no.", "date:")):
+        if any(
+            tok in low
+            for tok in (
+                "gstin",
+                "gtin",
+                "pan:",
+                "tan:",
+                "cin:",
+                "phone",
+                "tel:",
+                "mob:",
+                "email",
+                "http",
+                "www.",
+                "address",
+                "place of supply",
+                "state:",
+                "no.",
+                "date:",
+            )
+        ):
             continue
         if re.search(r"[A-Za-z]{3,}", clean):
             return clean
@@ -532,19 +610,23 @@ def _extract_party_from_lines(lines):
     return ""
 
 
+def _is_secondary_date_line(low_line):
+    return any(tok in low_line for tok in ("p.o.", "po-", "po no", "po date", "due date", "valid", "expiry"))
+
+
 def _extract_primary_date(lines, combined_text):
-    """Prefer primary Invoice/Payment/Document Date over P.O. Date or Period end."""
+    """Prefer primary Invoice/Bill/Receipt/Payment Date over P.O. or Due Date."""
     for line in lines:
         low = line.lower()
-        if "p.o." in low or "po-" in low or "dt." in low:
+        if _is_secondary_date_line(low):
             continue
-        if any(tok in low for tok in ("invoice date", "payment date", "date:", "date ", "period:")):
+        if any(tok in low for tok in ("invoice date", "bill date", "receipt date", "payment date", "doc date", "date:", "dated", "date ", "dt.", "period:")):
             dt = _normalize_date(line)
             if dt:
                 return dt
 
     for line in lines:
-        if "p.o." in line.lower() or "po-" in line.lower():
+        if _is_secondary_date_line(line.lower()):
             continue
         dt = _normalize_date(line)
         if dt:
@@ -558,11 +640,13 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
     combined = f"{original_filename}\n{extracted_text}"
 
     tabular_fields = None
+    source_kind = "ocr/text"
     if abs_path and os.path.splitext(original_filename)[1].lower() in {".csv", ".xlsx"}:
         rows = _read_tabular_dicts(abs_path, original_filename)
         tabular_fields = _extract_from_tabular_rows(rows)
 
     if tabular_fields:
+        source_kind = "tabular"
         doc_date = tabular_fields["doc_date"] or _normalize_date(combined)
         doc_number = tabular_fields["doc_number"]
         party_name = tabular_fields["party_name"]
@@ -575,8 +659,12 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
 
         reserved_doc_tokens = {"no", "number", "date", "null", "payment", "invoice", "bill", "ref"}
         doc_number = ""
-        for idx, line in enumerate(lines):
-            for pattern in DOC_NUM_PATTERNS:
+
+        # Pass 1: Explicit labeled document/invoice/bill patterns first
+        for pattern in DOC_NUM_PATTERNS[:3]:
+            for line in lines:
+                if "p.o." in line.lower() or "vehicle no" in line.lower():
+                    continue
                 m = pattern.search(line)
                 if m:
                     candidate = m.group(1).strip()
@@ -585,33 +673,48 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
                         break
             if doc_number:
                 break
-            if re.search(r"(?:invoice|bill|payment)\s*no\.?\s*[?:]?$", line, re.IGNORECASE) and idx + 1 < len(lines):
-                nxt = lines[idx + 1].strip()
-                if (
-                    re.match(r"^[A-Z0-9][A-Z0-9\-\/]{1,25}$", nxt, re.IGNORECASE)
-                    and nxt.lower() not in reserved_doc_tokens
-                    and any(ch.isdigit() for ch in nxt)
-                    and not _normalize_date(nxt)
-                ):
-                    doc_number = nxt[:100]
-                    break
-            # Also handle label line "Payment No?  Payment Date?" followed by "PY8/22-23  14-03-2025"
-            if re.search(r"(?:invoice|bill|payment)\s*no\.?", line, re.IGNORECASE) and idx + 1 < len(lines):
-                for tok in lines[idx + 1].split():
-                    if (
-                        re.match(r"^[A-Z0-9][A-Z0-9\-\/]{1,25}$", tok, re.IGNORECASE)
-                        and tok.lower() not in reserved_doc_tokens
-                        and any(ch.isdigit() for ch in tok)
-                        and not _normalize_date(tok)
-                    ):
-                        doc_number = tok[:100]
+
+        # Pass 2: Next-line value below labeled headers (e.g. "Payment No?" / "Account Number:")
+        if not doc_number:
+            for idx, line in enumerate(lines[:-1]):
+                if re.search(r"(?:invoice|bill|payment|receipt|account)\s*(?:no\.?|number)\s*[?:]?", line, re.IGNORECASE):
+                    for tok in lines[idx + 1].split():
+                        clean_tok = tok.strip(",;")
+                        if (
+                            re.match(r"^[A-Z0-9xX][A-Z0-9xX\-\/]{2,25}$", clean_tok, re.IGNORECASE)
+                            and clean_tok.lower() not in reserved_doc_tokens
+                            and any(ch.isdigit() for ch in clean_tok)
+                            and not _normalize_date(clean_tok)
+                        ):
+                            doc_number = clean_tok[:100]
+                            break
+                    if doc_number:
                         break
+
+        # Pass 3: Generic fallback patterns (#123, No. 412, INV-...)
+        if not doc_number:
+            for pattern in DOC_NUM_PATTERNS[3:]:
+                for line in lines:
+                    low = line.lower()
+                    if any(skip in low for skip in ("road", "street", "lane", "nagar", "pin", "phone", "gstin", "vehicle", "hsn")):
+                        continue
+                    m = pattern.search(line)
+                    if m:
+                        candidate = m.group(1).strip()
+                        if (
+                            candidate.lower() not in reserved_doc_tokens
+                            and any(ch.isdigit() for ch in candidate)
+                            and not _normalize_date(candidate)
+                        ):
+                            doc_number = candidate[:100]
+                            break
                 if doc_number:
                     break
 
         party_name = _extract_party_from_lines(lines)
 
-        norm_text = re.sub(r"(?:^|\s)[Rr](?=\d)", " ", extracted_text or "")
+        norm_lines = [re.sub(r"(?:^|\s)[Rr](?=\d)", " ", ln) for ln in lines]
+        norm_text = "\n".join(norm_lines)
 
         taxable_match = TAXABLE_RE.search(norm_text)
         taxable = _parse_float(taxable_match.group(1)) if taxable_match else 0.0
@@ -623,22 +726,38 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
             tax_match = TAX_FALLBACK_RE.search(norm_text)
             tax = _parse_float(tax_match.group(1)) if tax_match else 0.0
 
+        # Match totals line-by-line first so multi-column headers don't cross newlines
         total = 0.0
         for pat in TOTAL_PATTERNS:
-            m = pat.search(norm_text)
-            if m:
-                total = _parse_float(m.group(1))
-                if total > 0:
-                    break
+            for ln in norm_lines:
+                m = pat.search(ln)
+                if m:
+                    total = _parse_float(m.group(1))
+                    if total > 0:
+                        break
+            if total > 0:
+                break
 
-        # Next-line fallback for "AmountPaid" / "Total Debits" headers printed above values
+        # Next-line fallback for multi-column summary headers ("Total Debits ... Closing Balance")
         if total == 0.0:
-            for idx, line in enumerate(lines[:-1]):
-                if re.search(r"(?:grand\s*total|amount\s*pa[il]d|total\s*debits)", line, re.IGNORECASE):
-                    nums = [_parse_float(n) for n in re.findall(r"\b[\d,]+(?:\.\d{2})?\b", lines[idx + 1])]
+            for idx, line in enumerate(norm_lines[:-1]):
+                low_hdr = line.lower()
+                if re.search(r"(?:grand\s*total|invoice\s*total|amount\s*pa[il]d|total\s*debits|closing\s*balance)", low_hdr):
+                    nums = [_parse_float(n) for n in re.findall(r"\b[\d,]+(?:\.\d{2})?\b", norm_lines[idx + 1])]
                     valid_nums = [v for v in nums if v > 0]
                     if valid_nums:
-                        total = valid_nums[-1]
+                        if "total debits" in low_hdr and "opening balance" in low_hdr and len(valid_nums) >= 2:
+                            total = valid_nums[1]
+                        else:
+                            total = valid_nums[-1]
+                        break
+
+        if total == 0.0:
+            for pat in TOTAL_PATTERNS:
+                m = pat.search(norm_text)
+                if m:
+                    total = _parse_float(m.group(1))
+                    if total > 0:
                         break
 
         # Guard against spurious OCR tax exceeding total
@@ -650,7 +769,7 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
     elif taxable == 0.0 and total > 0 and tax > 0 and total >= tax:
         taxable = round(total - tax, 2)
 
-    return {
+    fields = {
         "doc_date": doc_date,
         "doc_number": doc_number,
         "party_name": party_name,
@@ -658,6 +777,8 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
         "tax_amount": tax,
         "total_amount": total,
     }
+    logger.info("Parsed accounting fields (file=%s, source=%s, fields=%s)", original_filename, source_kind, fields)
+    return fields
 
 
 def recompute_client_guardrails(client_id, firm_id):
@@ -805,6 +926,7 @@ def _parse_bank_entries_from_path(abs_path, doc):
 
                 desc = line
                 desc = TEXT_DATE_RE.sub("", desc)
+                desc = MONTH_FIRST_DATE_RE.sub("", desc)
                 desc = ISO_DATE_RE.sub("", desc)
                 desc = DMY_DATE_RE.sub("", desc)
                 desc = re.sub(r"\b\d[\d,]*\.\d{2}\b", "", desc)

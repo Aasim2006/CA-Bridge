@@ -1,6 +1,7 @@
 from datetime import timedelta
 from functools import wraps
 import io
+import logging
 import os
 import re
 import secrets
@@ -77,6 +78,9 @@ if not db_url:
     db_url = f"sqlite:///{os.path.join(BASE_DIR, 'ca_bridge.db')}"
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
+app.logger.setLevel(logging.INFO)
+logging.getLogger("extractor").setLevel(logging.INFO)
 app.config["SECRET_KEY"] = secret_key
 app.config["SQLALCHEMY_DATABASE_URI"] = db_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
@@ -216,6 +220,37 @@ def _extract_from_saved_or_bytes(stored_path, original_name, file_bytes):
             os.remove(tmp.name)
 
 
+def _resolve_category_and_log_extraction(
+    original_name, upload_tag, extracted_text, custom_names, fields, source_label="upload"
+):
+    """Assign category with Needs Review fallback on low confidence and log OCR/parser results."""
+    if upload_tag == AUTO_DETECT_TAG:
+        assigned_category, is_uncertain = classify_document(original_name, extracted_text, custom_names)
+        missing_all_core = (
+            not fields.get("doc_date")
+            and not (fields.get("party_name") or "").strip()
+            and float(fields.get("total_amount") or 0.0) <= 0.0
+        )
+        if is_uncertain or missing_all_core:
+            assigned_category = "Needs Review"
+    else:
+        assigned_category = upload_tag
+        is_uncertain = False
+
+    snippet = " ".join((extracted_text or "").split())[:240]
+    app.logger.info(
+        "Extraction [%s] file=%s chars=%d category=%s uncertain=%s snippet=%r fields=%s",
+        source_label,
+        original_name,
+        len(extracted_text or ""),
+        assigned_category,
+        is_uncertain,
+        snippet,
+        fields,
+    )
+    return assigned_category
+
+
 def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, uploader_user_id):
     """Validate quota/extensions, store files, extract text/fields, auto-sort, and recompute guardrails."""
     if not MONTH_PATTERN.match(batch_month):
@@ -268,10 +303,9 @@ def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, upl
         )
 
         extracted_text, fields = _extract_from_saved_or_bytes(stored_path, original_name, file_bytes)
-        if upload_tag == AUTO_DETECT_TAG:
-            assigned_category, _ = classify_document(original_name, extracted_text, custom_names)
-        else:
-            assigned_category = upload_tag
+        assigned_category = _resolve_category_and_log_extraction(
+            original_name, upload_tag, extracted_text, custom_names, fields, source_label="upload"
+        )
 
         doc = Document(
             firm_id=firm.id,
@@ -839,12 +873,17 @@ def reextract_client_documents(client_id):
             if not abs_path or not os.path.isfile(abs_path):
                 continue
             extracted_text = extract_text_from_file(abs_path, doc.original_filename)
-            if doc.upload_tag == AUTO_DETECT_TAG:
-                doc.assigned_category, _ = classify_document(
-                    doc.original_filename, extracted_text, custom_names
-                )
             fields = extract_accounting_fields(
                 doc.original_filename, extracted_text, abs_path=abs_path
+            )
+            effective_tag = doc.upload_tag if doc.upload_tag == AUTO_DETECT_TAG else doc.assigned_category
+            doc.assigned_category = _resolve_category_and_log_extraction(
+                doc.original_filename,
+                effective_tag,
+                extracted_text,
+                custom_names,
+                fields,
+                source_label="re-extract",
             )
             doc.doc_date = fields["doc_date"]
             doc.doc_number = fields["doc_number"]
