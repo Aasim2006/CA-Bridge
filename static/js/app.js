@@ -109,6 +109,7 @@ async function postJsonWithFallback(url, payload, selectEl, successMessage) {
     try {
         const response = await fetch(url, {
             method: "POST",
+            credentials: "same-origin",
             headers: {
                 "Content-Type": "application/json",
                 "X-Requested-With": "XMLHttpRequest",
@@ -117,6 +118,17 @@ async function postJsonWithFallback(url, payload, selectEl, successMessage) {
             body: JSON.stringify(payload),
         });
         if (!response.ok) {
+            let errData = null;
+            try {
+                errData = await response.json();
+            } catch (_) {
+                errData = null;
+            }
+            if (response.status === 400 && errData && errData.csrf_expired) {
+                showToast(errData.error || "Security token expired. Reloading page...");
+                setTimeout(() => window.location.reload(), 900);
+                return;
+            }
             throw new Error("Request failed");
         }
         showToast(successMessage);

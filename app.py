@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import secrets
+from urllib.parse import urlsplit
 import uuid
 
 from flask import (
@@ -19,7 +20,7 @@ from flask import (
     session,
     url_for,
 )
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFError, CSRFProtect
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
 
@@ -66,7 +67,8 @@ FLASK_ENV = os.environ.get("FLASK_ENV", "development").strip().lower()
 IS_PRODUCTION = FLASK_ENV == "production"
 
 secret_key = os.environ.get("SECRET_KEY", "").strip()
-if not secret_key:
+missing_secret_key = not secret_key
+if missing_secret_key:
     if IS_PRODUCTION:
         raise RuntimeError("SECRET_KEY environment variable must be set in production.")
     secret_key = "ca-bridge-phase1-dev-key"
@@ -81,18 +83,78 @@ app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 app.logger.setLevel(logging.INFO)
 logging.getLogger("extractor").setLevel(logging.INFO)
+
+if missing_secret_key:
+    app.logger.warning(
+        "SECRET_KEY environment variable is not set; using deterministic fallback key. "
+        "Set a persistent SECRET_KEY in production so sessions/CSRF tokens stay valid across workers."
+    )
+
+is_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT", "").strip())
 app.config["SECRET_KEY"] = secret_key
 app.config["SQLALCHEMY_DATABASE_URI"] = db_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = IS_PRODUCTION
+app.config["SESSION_COOKIE_SECURE"] = IS_PRODUCTION or is_railway
+app.config["SESSION_REFRESH_EACH_REQUEST"] = True
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
+app.config["WTF_CSRF_TIME_LIMIT"] = None
 
-if IS_PRODUCTION:
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 csrf = CSRFProtect(app)
 db.init_app(app)
+
+
+@app.errorhandler(CSRFError)
+def handle_csrf_error(err):
+    """Handle expired/invalid CSRF tokens cleanly for both AJAX requests and HTML forms."""
+    app.logger.warning(
+        "CSRF error on %s %s: %s",
+        request.method,
+        request.path,
+        err.description,
+    )
+    is_ajax = (
+        request.is_json
+        or request.headers.get("X-Requested-With") == "XMLHttpRequest"
+        or (
+            request.accept_mimetypes.accept_json
+            and not request.accept_mimetypes.accept_html
+        )
+    )
+    if is_ajax:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "csrf_expired": True,
+                    "error": "Security token expired. Please reload the page and try again.",
+                }
+            ),
+            400,
+        )
+
+    desc_low = (err.description or "").lower()
+    if "expired" in desc_low or "session token is missing" in desc_low:
+        flash("Your form session expired. Please submit again.", "warning")
+        target = None
+        if request.referrer:
+            parsed = urlsplit(request.referrer)
+            if parsed.netloc == request.host and parsed.path:
+                target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        if not target:
+            if getattr(g, "current_user", None) or session.get("user_id"):
+                target = url_for("dashboard")
+            elif request.path in {"/signup", "/login"} or request.path.startswith("/upload-link/"):
+                target = request.path
+            else:
+                target = url_for("login")
+        return redirect(target)
+
+    flash("Security check failed. Please reload the page and try again.", "error")
+    return render_template("login.html", email=""), 400
 
 
 def init_db():
@@ -384,9 +446,10 @@ def load_logged_in_user():
 @app.context_processor
 def inject_template_globals():
     """Expose current_user, current_firm, and configuration constants to Jinja2."""
-    current_firm = g.current_user.firm if g.current_user else None
+    current_user = getattr(g, "current_user", None)
+    current_firm = current_user.firm if current_user else None
     return {
-        "current_user": g.current_user,
+        "current_user": current_user,
         "current_firm": current_firm,
         "plan_tiers": PLAN_TIERS,
         "client_statuses": CLIENT_STATUSES,
@@ -458,6 +521,7 @@ def signup():
         )
         db.session.commit()
 
+        session.permanent = True
         session["user_id"] = admin_user.id
         session["firm_id"] = firm.id
         flash(f"Welcome to CA Bridge, {admin_user.name}! Your 14-day trial is active.", "success")
@@ -485,6 +549,7 @@ def login():
             return render_template("login.html", email=email)
 
         session.clear()
+        session.permanent = True
         session["user_id"] = user.id
         session["firm_id"] = user.firm_id
         log_activity(f"{user.name} logged in", firm_id=user.firm_id, user_id=user.id)
