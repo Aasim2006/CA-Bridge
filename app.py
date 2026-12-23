@@ -2,6 +2,7 @@ from datetime import timedelta
 from functools import wraps
 import io
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -56,7 +57,13 @@ from models import (
     seed_default_categories,
     utc_now,
 )
-from storage import delete_firm_storage, delete_stored_file, materialize_temp_file, save_file_bytes
+from storage import (
+    delete_firm_storage,
+    delete_stored_file,
+    materialize_temp_file,
+    read_file_bytes,
+    save_file_bytes,
+)
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 UPLOADS_ROOT = os.path.join(BASE_DIR, "uploads")
@@ -1186,6 +1193,75 @@ def _parse_amount(raw_val):
         return max(0.0, round(float(raw_val or 0), 2))
     except (TypeError, ValueError):
         return 0.0
+
+
+@app.route("/client/<int:client_id>/doc/<int:doc_id>/view")
+@login_required
+def view_document(client_id, doc_id):
+    """Stream an uploaded document inline for preview or as attachment when ?download=1."""
+    firm_id = g.current_user.firm_id
+    client = Client.query.filter_by(
+        id=client_id,
+        firm_id=firm_id,
+        deleted_at=None,
+    ).first_or_404()
+
+    doc = Document.query.filter_by(
+        id=doc_id,
+        client_id=client.id,
+        firm_id=firm_id,
+    ).first_or_404()
+
+    raw_bytes = read_file_bytes(doc.stored_path, BASE_DIR)
+    if raw_bytes is None:
+        app.logger.warning(
+            "Stored file missing for doc_id=%s client_id=%s firm_id=%s key=%s",
+            doc.id,
+            client.id,
+            firm_id,
+            doc.stored_path,
+        )
+        wants_json = (
+            request.is_json
+            or request.headers.get("X-Requested-With") == "XMLHttpRequest"
+            or (
+                request.accept_mimetypes.accept_json
+                and not request.accept_mimetypes.accept_html
+            )
+        )
+        if wants_json:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": f"File '{doc.original_filename}' could not be found in storage.",
+                    }
+                ),
+                404,
+            )
+        flash(
+            f"File '{doc.original_filename}' is missing or has already been deleted from storage.",
+            "error",
+        )
+        return redirect(
+            url_for(
+                "client_detail",
+                client_id=client.id,
+                month=request.args.get("month", doc.batch_month),
+                nolog=1,
+            )
+        )
+
+    is_download = request.args.get("download", "").strip().lower() in {"1", "true", "yes"}
+    mime_type = mimetypes.guess_type(doc.original_filename)[0] or "application/octet-stream"
+    response = send_file(
+        io.BytesIO(raw_bytes),
+        mimetype=mime_type,
+        as_attachment=is_download,
+        download_name=doc.original_filename,
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.route("/client/<int:client_id>/documents/<int:doc_id>/update", methods=["POST"])

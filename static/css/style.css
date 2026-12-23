@@ -1139,6 +1139,32 @@ select:focus {
     min-width: 170px;
 }
 
+.doc-file-link {
+    color: var(--text);
+    word-break: break-word;
+}
+
+.doc-file-link:hover {
+    color: var(--primary);
+    text-decoration: underline;
+}
+
+.doc-file-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.78rem;
+}
+
+.doc-mini-link {
+    font-weight: 600;
+    color: var(--primary);
+}
+
+.doc-mini-link:hover {
+    text-decoration: underline;
+}
+
 .flag-badges {
     display: flex;
     flex-wrap: wrap;

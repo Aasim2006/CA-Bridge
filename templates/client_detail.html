@@ -213,10 +213,25 @@
                 <tr class="{% if doc.is_duplicate or doc.is_wrong_month %}row-flagged{% endif %}">
                     <td>
                         <div class="doc-file-cell">
-                            <strong>{{ doc.original_filename }}</strong>
+                            <a href="{{ url_for('view_document', client_id=client.id, doc_id=doc.id) }}"
+                               target="_blank"
+                               rel="noopener"
+                               class="doc-file-link"
+                               title="Open {{ doc.original_filename }} in new tab">
+                                <strong>{{ doc.original_filename }}</strong>
+                            </a>
                             <div class="muted small-text">
                                 <code class="mono">{{ doc.batch_month }}</code>
                                 &bull; {{ doc.upload_tag }}
+                            </div>
+                            <div class="doc-file-actions">
+                                <a href="{{ url_for('view_document', client_id=client.id, doc_id=doc.id) }}"
+                                   target="_blank"
+                                   rel="noopener"
+                                   class="doc-mini-link">View</a>
+                                <span class="muted">&middot;</span>
+                                <a href="{{ url_for('view_document', client_id=client.id, doc_id=doc.id, download=1) }}"
+                                   class="doc-mini-link">Download</a>
                             </div>
                             {% if doc.is_duplicate or doc.is_wrong_month or doc.needs_review_flag or doc.is_expiring_soon %}
                             <div class="flag-badges" title="{{ doc.flag_reason }}">
