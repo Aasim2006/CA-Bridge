@@ -345,8 +345,9 @@ def _extract_pdf_text(abs_path):
         return ""
 
 
-def _extract_image_text(abs_path):
+def _extract_image_text_with_error(abs_path):
     """Preprocess image with Pillow and extract reading-order lines via RapidOCR (with Tesseract fallback)."""
+    rapid_exc = None
     try:
         import numpy as np  # type: ignore
         from PIL import Image, ImageOps  # type: ignore
@@ -365,39 +366,54 @@ def _extract_image_text(abs_path):
                 results, _ = ocr(np.array(img))
                 lines = _group_ocr_boxes_into_lines(results)
                 if lines:
-                    return "\n".join(lines)
+                    return "\n".join(lines), None
                 logger.info("RapidOCR detected 0 text lines on %s (size=%sx%s)", abs_path, w, h)
-            except Exception:
-                logger.warning("RapidOCR failed on %s", abs_path, exc_info=True)
+            except Exception as exc:
+                rapid_exc = exc
+                logger.exception("RapidOCR failed on %s", abs_path)
 
             try:
                 import pytesseract  # type: ignore
 
-                return pytesseract.image_to_string(img)
-            except Exception as exc:
-                logger.debug("Tesseract fallback unavailable/failed on %s: %s", abs_path, exc)
-                return ""
-    except Exception:
-        logger.warning("Image preprocessing failed on %s", abs_path, exc_info=True)
-        return ""
+                return pytesseract.image_to_string(img), None
+            except Exception as tess_exc:
+                if rapid_exc is not None:
+                    logger.warning(
+                        "Tesseract fallback also failed on %s after RapidOCR error: %s",
+                        abs_path,
+                        tess_exc,
+                    )
+                    return "", f"RapidOCR: {rapid_exc}; Tesseract: {tess_exc}"
+                logger.debug("Tesseract fallback unavailable/failed on %s: %s", abs_path, tess_exc)
+                return "", None
+    except Exception as exc:
+        logger.exception("Image preprocessing/OCR failed on %s", abs_path)
+        return "", str(exc)
+
+
+def _extract_image_text(abs_path):
+    text, _ = _extract_image_text_with_error(abs_path)
+    return text
 
 
 def extract_text_from_file(abs_path, original_filename):
     """Extract readable text from TXT, CSV, XLSX, PDF, or image files with safe fallbacks."""
     ext = os.path.splitext(original_filename)[1].lower()
     text = ""
+    ocr_error = None
     if ext in {".csv", ".txt"}:
         try:
             with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read(512 * 1024)
-        except Exception:
-            text = ""
+        except Exception as exc:
+            ocr_error = str(exc)
+            logger.exception("Text read failed on %s", abs_path)
     elif ext == ".xlsx":
         text = _extract_xlsx_text(abs_path)
     elif ext == ".pdf":
         text = _extract_pdf_text(abs_path)
     elif ext in {".jpg", ".jpeg", ".png", ".webp"}:
-        text = _extract_image_text(abs_path)
+        text, ocr_error = _extract_image_text_with_error(abs_path)
 
     compact_snippet = " ".join((text or "").split())[:240]
     if compact_snippet:
@@ -407,6 +423,13 @@ def extract_text_from_file(abs_path, original_filename):
             ext,
             len(text),
             compact_snippet,
+        )
+    elif ocr_error:
+        logger.error(
+            "OCR/text extract failed (file=%s, ext=%s, error=%s)",
+            original_filename,
+            ext,
+            ocr_error,
         )
     else:
         logger.warning("OCR/text extract returned empty text (file=%s, ext=%s)", original_filename, ext)
