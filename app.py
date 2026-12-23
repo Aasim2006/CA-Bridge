@@ -22,6 +22,7 @@ from flask import (
     url_for,
 )
 from flask_wtf.csrf import CSRFError, CSRFProtect
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
 
@@ -67,7 +68,8 @@ from storage import (
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 UPLOADS_ROOT = os.path.join(BASE_DIR, "uploads")
-ALLOWED_EXTENSIONS = {"pdf", "jpg", "jpeg", "png", "webp", "csv", "txt", "xlsx"}
+ALLOWED_EXTENSIONS = {"pdf", "jpg", "jpeg", "png"}
+MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB per file (no per-batch file count limit)
 MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 FLASK_ENV = os.environ.get("FLASK_ENV", "development").strip().lower()
@@ -178,6 +180,28 @@ def handle_csrf_error(err):
 
     flash("Security check failed. Please reload the page and try again.", "error")
     return render_template("login.html", email=""), 400
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_request_too_large(err):
+    """Return a friendly message if a proxy/request body limit triggers 413."""
+    if request.is_json or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Upload payload exceeded the server request limit (max 5 MB per file).",
+                }
+            ),
+            413,
+        )
+    flash("Upload payload is too large (max 5 MB per file). Please upload smaller files.", "error")
+    target = url_for("dashboard") if session.get("user_id") else url_for("login")
+    if request.referrer:
+        parsed = urlsplit(request.referrer)
+        if parsed.netloc == request.host and parsed.path:
+            target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    return redirect(target)
 
 
 def init_db():
@@ -336,8 +360,25 @@ def _resolve_category_and_log_extraction(
     return assigned_category
 
 
+def _measure_file_size(file_storage):
+    """Measure uploaded file size in bytes without loading oversized files into RAM."""
+    stream = getattr(file_storage, "stream", file_storage)
+    try:
+        stream.seek(0, os.SEEK_END)
+        size = int(stream.tell())
+        stream.seek(0)
+        return size
+    except Exception:
+        chunk = stream.read(MAX_FILE_SIZE_BYTES + 1)
+        try:
+            stream.seek(0)
+        except Exception:
+            pass
+        return len(chunk)
+
+
 def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, uploader_user_id):
-    """Validate quota/extensions, store files, extract text/fields, auto-sort, and recompute guardrails."""
+    """Validate quota, extensions, and 5 MB per-file size; process sequentially and recompute guardrails."""
     if not MONTH_PATTERN.match(batch_month):
         return False, "Please choose a valid batch month (YYYY-MM).", 0
 
@@ -354,7 +395,22 @@ def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, upl
         return (
             False,
             f"Unsupported file type: {', '.join(invalid_files)}. "
-            "Allowed types: PDF, JPG, JPEG, PNG, WEBP, CSV, TXT, XLSX.",
+            "Allowed types: PDF, JPG, JPEG, PNG.",
+            0,
+        )
+
+    oversized_files = []
+    for uploaded_file in valid_files:
+        size_bytes = _measure_file_size(uploaded_file)
+        if size_bytes > MAX_FILE_SIZE_BYTES:
+            oversized_files.append(
+                f"{uploaded_file.filename.strip()} ({size_bytes / (1024 * 1024):.2f} MB)"
+            )
+    if oversized_files:
+        return (
+            False,
+            f"File size limit exceeded (max 5 MB per file): {', '.join(oversized_files)}. "
+            "Please upload files of 5 MB or less.",
             0,
         )
 
@@ -376,6 +432,12 @@ def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, upl
         except Exception:
             pass
         file_bytes = uploaded_file.read()
+        if len(file_bytes) > MAX_FILE_SIZE_BYTES:
+            return (
+                False,
+                f"File size limit exceeded (max 5 MB per file): {original_name}.",
+                0,
+            )
 
         stored_path = save_file_bytes(
             firm_id=firm.id,
@@ -388,6 +450,7 @@ def process_uploaded_files(firm, client, batch_month, upload_tag, raw_files, upl
         )
 
         extracted_text, fields = _extract_from_saved_or_bytes(stored_path, original_name, file_bytes)
+        del file_bytes
         assigned_category = _resolve_category_and_log_extraction(
             original_name, upload_tag, extracted_text, custom_names, fields, source_label="upload"
         )

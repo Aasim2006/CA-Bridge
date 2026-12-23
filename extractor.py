@@ -340,13 +340,23 @@ def _extract_pdf_text(abs_path):
         with open(abs_path, "rb") as f:
             raw = f.read(512 * 1024)
         chunks = re.findall(rb"[A-Za-z0-9][A-Za-z0-9\s\-\/:.,@#&*()_+=]{3,}", raw)
-        return "\n".join(chunk.decode("latin-1", errors="ignore") for chunk in chunks[:500])
+        filtered = []
+        for chunk in chunks[:500]:
+            s = chunk.decode("latin-1", errors="ignore").strip()
+            low = s.lower()
+            if re.match(r"^pdf-\d+\.\d+$", low) or low in {"endobj", "endstream", "startxref", "xref", "obj", "stream", "eof"}:
+                continue
+            filtered.append(s)
+        return "\n".join(filtered)
     except Exception:
         return ""
 
 
+MAX_OCR_IMAGE_DIM = 1600
+
+
 def _extract_image_text_with_error(abs_path):
-    """Preprocess image with Pillow and extract reading-order lines via RapidOCR (with Tesseract fallback)."""
+    """Preprocess image with Pillow (max side 1600px) and extract lines via RapidOCR."""
     rapid_exc = None
     try:
         import numpy as np  # type: ignore
@@ -356,10 +366,15 @@ def _extract_image_text_with_error(abs_path):
             img = ImageOps.exif_transpose(img).convert("RGB")
             w, h = img.size
             max_dim = max(w, h)
-            if max_dim < 500:
-                img = img.resize((w * 3, h * 3), Image.Resampling.LANCZOS)
-            elif max_dim < 1200:
-                img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
+            if max_dim > MAX_OCR_IMAGE_DIM:
+                img.thumbnail((MAX_OCR_IMAGE_DIM, MAX_OCR_IMAGE_DIM), Image.Resampling.LANCZOS)
+            elif max_dim < 500:
+                scale = min(3.0, MAX_OCR_IMAGE_DIM / max(1, max_dim))
+                img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+            elif max_dim < 1000:
+                scale = min(2.0, MAX_OCR_IMAGE_DIM / max(1, max_dim))
+                img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+            w, h = img.size
 
             try:
                 ocr = _get_rapid_ocr()

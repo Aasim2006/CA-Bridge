@@ -260,6 +260,20 @@ function formatBytes(bytes) {
 }
 
 function initUploadPreviews() {
+    const MAX_FILE_BYTES = 5 * 1024 * 1024;
+    const ALLOWED_EXTS = new Set(["pdf", "jpg", "jpeg", "png"]);
+
+    const getFileIssue = (file) => {
+        const ext = (file.name.split(".").pop() || "").toLowerCase();
+        if (!file.name.includes(".") || !ALLOWED_EXTS.has(ext)) {
+            return "Unsupported type (PDF, JPG, JPEG, PNG only)";
+        }
+        if (file.size > MAX_FILE_BYTES) {
+            return "Exceeds 5 MB per-file limit";
+        }
+        return "";
+    };
+
     document.querySelectorAll("[data-upload-form]").forEach((form) => {
         const input = form.querySelector("[data-upload-input]");
         const previewBox = form.querySelector("[data-upload-preview]");
@@ -281,18 +295,27 @@ function initUploadPreviews() {
             }
 
             previewBox.hidden = false;
-            if (submitBtn) submitBtn.disabled = false;
-
             const totalSize = files.reduce((acc, f) => acc + f.size, 0);
-            summaryEl.textContent = `${files.length} file${files.length === 1 ? "" : "s"} ready to upload (${formatBytes(totalSize)})`;
+            const invalidCount = files.filter((f) => Boolean(getFileIssue(f))).length;
+            if (submitBtn) submitBtn.disabled = invalidCount > 0;
+
+            summaryEl.textContent = invalidCount > 0
+                ? `${files.length} file${files.length === 1 ? "" : "s"} selected (${invalidCount} invalid — remove before uploading)`
+                : `${files.length} file${files.length === 1 ? "" : "s"} ready to upload (${formatBytes(totalSize)})`;
 
             files.forEach((file, index) => {
+                const issue = getFileIssue(file);
                 const li = document.createElement("li");
                 li.className = "upload-preview-item";
 
                 const info = document.createElement("span");
                 info.className = "upload-preview-name";
-                info.textContent = `${file.name} (${formatBytes(file.size)})`;
+                info.textContent = issue
+                    ? `${file.name} (${formatBytes(file.size)}) — ${issue}`
+                    : `${file.name} (${formatBytes(file.size)})`;
+                if (issue) {
+                    info.style.color = "var(--danger)";
+                }
 
                 const removeBtn = document.createElement("button");
                 removeBtn.type = "button";
@@ -335,6 +358,12 @@ function initUploadPreviews() {
             if (count === 0) {
                 event.preventDefault();
                 showToast("Select at least one file first");
+                return;
+            }
+            const badFile = Array.from(buffer.files).find((f) => Boolean(getFileIssue(f)));
+            if (badFile) {
+                event.preventDefault();
+                showToast(`${badFile.name}: ${getFileIssue(badFile)}`);
                 return;
             }
             const names = Array.from(buffer.files).map((f) => f.name).slice(0, 5).join(", ");
