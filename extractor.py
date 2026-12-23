@@ -24,18 +24,30 @@ MONTH_FIRST_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-DOC_NUM_PATTERNS = (
+PRIMARY_DOC_NUM_PATTERNS = (
     re.compile(
-        r"(?:tax\s*invoice|invoice|bill|payment|voucher|receipt|memo|challan|order|doc(?:ument)?|utr|ref(?:erence)?)\s*(?:no\.?|number|#)?\s*[:#\-]\s*([A-Z0-9][A-Z0-9\-_\/]{1,28})",
+        r"(?:tax\s*invoice|invoice|bill|cash\s*memo|memo|voucher|receipt|challan|order|doc(?:ument)?|payment(?!\s*ref))\s*(?:no\.?|number|#)?\s*[:#\-]\s*([A-Z0-9][A-Z0-9\-_\/]{1,28})",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:invoice|bill|payment|voucher|receipt|memo|challan|order|doc(?:ument)?|ref(?:erence)?)\s+(?:no\.?|number)\s*\.?\s*([A-Z0-9][A-Z0-9\-_\/]{1,28})",
+        r"(?:tax\s*invoice|invoice|bill|cash\s*memo|memo|voucher|receipt|challan|order|doc(?:ument)?|payment(?!\s*ref))\s+(?:no\.?|number)\s*\.?\s*([A-Z0-9][A-Z0-9\-_\/]{1,28})",
         re.IGNORECASE,
     ),
     re.compile(r"\bB\.?\s*No\.?\s*[:.\-]?\s*([A-Z0-9][A-Z0-9\-_\/]{1,20})", re.IGNORECASE),
+)
+GENERIC_DOC_NUM_PATTERNS = (
     re.compile(r"(?:^|\s)(?:No\.?|#)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-_\/]{1,24})", re.IGNORECASE),
-    re.compile(r"\b((?:INV|BILL|REC|SI|PB|PY|ORD|REF|UTR)[-_/]?[A-Z0-9\-_\/]{1,18})\b", re.IGNORECASE),
+    re.compile(r"\b((?:INV|BILL|REC|SI|PB|PY|ORD)[-_/]?[A-Z0-9\-_\/]{1,18})\b", re.IGNORECASE),
+)
+DOC_NUM_PATTERNS = PRIMARY_DOC_NUM_PATTERNS + GENERIC_DOC_NUM_PATTERNS
+
+PAYMENT_REF_RE = re.compile(
+    r"\b((?:NEFT|RTGS|IMPS|UPI|UTR)[-_\/]?[A-Z0-9]{4,24})\b",
+    re.IGNORECASE,
+)
+PAYMENT_REF_LABEL_RE = re.compile(
+    r"\b(?:payment\s*ref(?:erence)?|utr(?:\s*no\.?)?|ref(?:erence)?\s*(?:no\.?|id|#)?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-_\/]{3,28})",
+    re.IGNORECASE,
 )
 
 PARTY_LABEL_RE = re.compile(
@@ -57,7 +69,7 @@ TAX_FALLBACK_RE = re.compile(
 )
 TOTAL_PATTERNS = (
     re.compile(
-        r"(?:grand\s*total|invoice\s*total|bill\s*total|net\s*(?:amount\s*)?payable|amount\s*payable|amount\s*pa[il]d|total\s*payable|final\s*total|balance\s*due|total\s*amount|invoice\s*value)\s*[:\-]?\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?:grand\s*total|invoice\s*total|bill\s*total|total\s*invoice\s*(?:value|amount)|net\s*(?:amount\s*)?payable|amount\s*payable|amount\s*pa[il]d|total\s*payable|final\s*(?:total|amount)|balance\s*due|total\s*amount(?!\s*(?:before|excl))|invoice\s*value)\s*(?:\(\s*incl\.?[^)]*\))?\s*[:\-]?\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -65,11 +77,11 @@ TOTAL_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<!taxable\s)(?<!sub\s)(?<!sub-)(?<!sub)(?<!before\s)\btotal\s*[:\-]\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?<!taxable\s)(?<!sub\s)(?<!sub-)(?<!sub)(?<!before\s)\btotal\s*(?:\(\s*incl\.?[^)]*\))?(?!\s*(?:taxable|before\s*tax|excl))\s*[:\-]\s*(?:rs\.?|inr|₹|\$|r)?\s*([\d,]+(?:\.\d{1,2})?)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<!taxable\s)(?<!sub\s)(?<!sub-)(?<!sub)(?<!before\s)\btotal\s+(?:rs\.?|inr|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?<!taxable\s)(?<!sub\s)(?<!sub-)(?<!sub)(?<!before\s)\btotal\s*(?:\(\s*incl\.?[^)]*\))?(?!\s*(?:taxable|before\s*tax|excl))\s+(?:rs\.?|inr|₹|\$)?\s*([\d,]+(?:\.\d{1,2})?)",
         re.IGNORECASE,
     ),
 )
@@ -724,18 +736,28 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
         lines = [ln.strip() for ln in (extracted_text or "").splitlines() if ln.strip()]
         doc_date = _extract_primary_date(lines, combined)
 
-        reserved_doc_tokens = {"no", "number", "date", "null", "payment", "invoice", "bill", "ref"}
+        reserved_doc_tokens = {"no", "number", "date", "null", "payment", "invoice", "bill", "ref", "reference"}
         doc_number = ""
 
-        # Pass 1: Explicit labeled document/invoice/bill patterns first
-        for pattern in DOC_NUM_PATTERNS[:3]:
+        # Pass 1: Explicit labeled document/invoice/bill patterns first (excluding payment transfer refs)
+        for pattern in PRIMARY_DOC_NUM_PATTERNS:
             for line in lines:
-                if "p.o." in line.lower() or "vehicle no" in line.lower():
+                low_line = line.lower()
+                if "p.o." in low_line or "vehicle no" in low_line:
+                    continue
+                if (
+                    re.search(r"\b(?:payment\s*ref|utr|ref(?:erence)?\s*(?:no\.?|number|#|:))", low_line)
+                    and not re.search(r"\b(?:invoice|bill|cash\s*memo|receipt)\b", low_line)
+                ):
                     continue
                 m = pattern.search(line)
                 if m:
                     candidate = m.group(1).strip()
-                    if candidate.lower() not in reserved_doc_tokens and any(ch.isdigit() for ch in candidate):
+                    if (
+                        candidate.lower() not in reserved_doc_tokens
+                        and any(ch.isdigit() for ch in candidate)
+                        and not _is_payment_transfer_ref(candidate)
+                    ):
                         doc_number = candidate[:100]
                         break
             if doc_number:
@@ -744,6 +766,8 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
         # Pass 2: Next-line value below labeled headers (e.g. "Payment No?" / "Account Number:")
         if not doc_number:
             for idx, line in enumerate(lines[:-1]):
+                if re.search(r"payment\s*ref", line, re.IGNORECASE):
+                    continue
                 if re.search(r"(?:invoice|bill|payment|receipt|account)\s*(?:no\.?|number)\s*[?:]?", line, re.IGNORECASE):
                     for tok in lines[idx + 1].split():
                         clean_tok = tok.strip(",;")
@@ -752,6 +776,7 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
                             and clean_tok.lower() not in reserved_doc_tokens
                             and any(ch.isdigit() for ch in clean_tok)
                             and not _normalize_date(clean_tok)
+                            and not _is_payment_transfer_ref(clean_tok)
                         ):
                             doc_number = clean_tok[:100]
                             break
@@ -760,10 +785,15 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
 
         # Pass 3: Generic fallback patterns (#123, No. 412, INV-...)
         if not doc_number:
-            for pattern in DOC_NUM_PATTERNS[3:]:
+            for pattern in GENERIC_DOC_NUM_PATTERNS:
                 for line in lines:
                     low = line.lower()
                     if any(skip in low for skip in ("road", "street", "lane", "nagar", "pin", "phone", "gstin", "vehicle", "hsn")):
+                        continue
+                    if (
+                        re.search(r"\b(?:payment\s*ref|utr|ref(?:erence)?\s*(?:no\.?|number|#|:))", low)
+                        and not re.search(r"\b(?:invoice|bill|cash\s*memo|receipt)\b", low)
+                    ):
                         continue
                     m = pattern.search(line)
                     if m:
@@ -772,6 +802,7 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
                             candidate.lower() not in reserved_doc_tokens
                             and any(ch.isdigit() for ch in candidate)
                             and not _normalize_date(candidate)
+                            and not _is_payment_transfer_ref(candidate)
                         ):
                             doc_number = candidate[:100]
                             break
@@ -793,17 +824,31 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
             tax_match = TAX_FALLBACK_RE.search(norm_text)
             tax = _parse_float(tax_match.group(1)) if tax_match else 0.0
 
-        # Match totals line-by-line first so multi-column headers don't cross newlines
-        total = 0.0
-        for pat in TOTAL_PATTERNS:
+        # Match totals line-by-line first so multi-column headers don't cross newlines.
+        # Prefer highest-priority total pattern (Grand Total / Invoice Total) and bottom-most
+        # match, favoring tax-inclusive totals over pre-tax subtotals when GST is present.
+        total_candidates = []
+        for prio, pat in enumerate(TOTAL_PATTERNS):
             for ln in norm_lines:
-                m = pat.search(ln)
-                if m:
-                    total = _parse_float(m.group(1))
-                    if total > 0:
-                        break
-            if total > 0:
-                break
+                for m in pat.finditer(ln):
+                    val = _parse_float(m.group(1))
+                    if val > 0:
+                        total_candidates.append((prio, val))
+
+        total = 0.0
+        if total_candidates:
+            expected_incl = round(taxable + tax, 2) if (taxable > 0 and tax > 0) else 0.0
+            incl_matches = [v for _, v in total_candidates if expected_incl > 0 and abs(v - expected_incl) <= 1.0]
+            if incl_matches:
+                total = incl_matches[-1]
+            else:
+                best_prio = total_candidates[0][0]
+                best_vals = [v for p, v in total_candidates if p == best_prio]
+                total = best_vals[-1]
+                if taxable > 0 and tax > 0 and abs(total - taxable) < 0.01:
+                    larger = [v for _, v in total_candidates if v > taxable + 0.01]
+                    if larger:
+                        total = larger[-1]
 
         # Next-line fallback for multi-column summary headers ("Total Debits ... Closing Balance")
         if total == 0.0:
@@ -833,12 +878,17 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
 
     if total == 0.0 and taxable > 0:
         total = round(taxable + tax, 2)
+    elif taxable > 0 and tax > 0 and tax < taxable and abs(total - taxable) < 0.01:
+        total = round(taxable + tax, 2)
     elif taxable == 0.0 and total > 0 and tax > 0 and total >= tax:
         taxable = round(total - tax, 2)
+
+    payment_ref = _extract_payment_ref(extracted_text)
 
     fields = {
         "doc_date": doc_date,
         "doc_number": doc_number,
+        "payment_ref": payment_ref,
         "party_name": party_name,
         "taxable_amount": taxable,
         "tax_amount": tax,
@@ -846,6 +896,34 @@ def extract_accounting_fields(original_filename, extracted_text, abs_path=None):
     }
     logger.info("Parsed accounting fields (file=%s, source=%s, fields=%s)", original_filename, source_kind, fields)
     return fields
+
+
+def _is_payment_transfer_ref(val):
+    """Return True if val looks like a bank transfer / payment reference (NEFT/RTGS/IMPS/UPI/UTR)."""
+    return bool(re.match(r"^(?:NEFT|RTGS|IMPS|UPI|UTR)\b|^(?:NEFT|RTGS|IMPS|UPI|UTR)\d", (val or "").strip(), re.IGNORECASE))
+
+
+def _extract_payment_ref(text):
+    """Extract payment transfer / UTR reference separately from invoice/bill numbers."""
+    if not text:
+        return ""
+    for raw_line in text.splitlines():
+        line = " ".join(raw_line.split())
+        if not line:
+            continue
+        m = PAYMENT_REF_RE.search(line)
+        if m:
+            return m.group(1).strip()[:100]
+    for raw_line in text.splitlines():
+        line = " ".join(raw_line.split())
+        if not line:
+            continue
+        m = PAYMENT_REF_LABEL_RE.search(line)
+        if m:
+            cand = (m.group(1) if m.lastindex else m.group(0)).strip()
+            if cand and cand.lower() not in {"no", "number", "date", "null", "ref", "reference"} and any(ch.isdigit() for ch in cand):
+                return cand[:100]
+    return ""
 
 
 def recompute_client_guardrails(client_id, firm_id):
@@ -903,6 +981,37 @@ def _extract_bank_entries_from_doc(doc, base_dir):
         return _parse_bank_entries_from_path(abs_path, doc)
 
 
+def _is_bank_header_or_summary_line(low):
+    """Return True if a lowercase bank statement line is a header, opening/closing balance, or summary row."""
+    if not low:
+        return True
+    if any(
+        tok in low
+        for tok in (
+            "opening",
+            "0pening",
+            "closing",
+            "brought forward",
+            "carried forward",
+            "period:",
+            "total debits",
+            "total credits",
+            "statement summary",
+            "account summary",
+            "balance b/f",
+            "balance c/f",
+        )
+    ):
+        return True
+    if re.search(r"\b(?:b/f|c/f|op\.?\s*bal|cl\.?\s*bal)\b", low):
+        return True
+    if ("debit" in low and "credit" in low) or (
+        "date" in low and any(col in low for col in ("description", "remarks", "particulars", "narration", "balance"))
+    ):
+        return True
+    return False
+
+
 def _parse_bank_entries_from_path(abs_path, doc):
     entries = []
 
@@ -912,6 +1021,9 @@ def _parse_bank_entries_from_path(abs_path, doc):
             rows = _read_tabular_dicts(abs_path, doc.original_filename)
             for idx, row in enumerate(rows, start=1):
                 norm = {(k or "").strip().lower(): (str(v) if v is not None else "").strip() for k, v in row.items()}
+                row_joined = " ".join(v for v in norm.values() if v).lower()
+                if _is_bank_header_or_summary_line(row_joined):
+                    continue
                 tx_date = ""
                 ref = ""
                 desc = ""
@@ -954,9 +1066,16 @@ def _parse_bank_entries_from_path(abs_path, doc):
             prev_balance = None
             for idx, line in enumerate(raw_lines, start=1):
                 low = line.lower()
-                if "opening" in low or "closing" in low or "period:" in low:
+                if _is_bank_header_or_summary_line(low):
                     bal_nums = re.findall(r"\b\d[\d,]*\.\d{2}\b", line)
-                    if "opening" in low and bal_nums:
+                    if (
+                        prev_balance is None
+                        and (
+                            any(k in low for k in ("opening", "0pening", "brought forward"))
+                            or re.search(r"\b(?:b/f|op\.?\s*bal)\b", low)
+                        )
+                        and bal_nums
+                    ):
                         prev_balance = _parse_float(bal_nums[-1])
                     continue
 
@@ -980,7 +1099,7 @@ def _parse_bank_entries_from_path(abs_path, doc):
 
                 if curr_balance is not None and prev_balance is not None:
                     tx_type = "Credit" if curr_balance > prev_balance else "Debit"
-                elif any(tok in low for tok in ("cr", "deposit", "sales")):
+                elif re.search(r"\b(?:cr|credit|deposit|sales|received)\b", low):
                     tx_type = "Credit"
                 else:
                     tx_type = "Debit"
@@ -988,8 +1107,18 @@ def _parse_bank_entries_from_path(abs_path, doc):
                 if curr_balance is not None:
                     prev_balance = curr_balance
 
-                ref_match = re.search(r"\b((?:NEFT|RTGS|IMPS|UPI)\d{6,16}|\d{5,8})\b", line)
-                ref = ref_match.group(1) if ref_match else ""
+                ref = ""
+                m_pay_ref = PAYMENT_REF_RE.search(line)
+                if m_pay_ref:
+                    ref = m_pay_ref.group(1).strip()
+                else:
+                    m_chq = re.search(r"\b(?:CHQ|CHEQUE)\s*(?:NO\.?|#|:)?\s*(?=[A-Z0-9-]*\d)([A-Z0-9-]{4,16})\b", line, re.IGNORECASE)
+                    if m_chq:
+                        ref = m_chq.group(1).strip()
+                    else:
+                        m_num_ref = re.search(r"(?<![\d.,])\b(\d{5,10})(?![\d.,])\b", line)
+                        if m_num_ref:
+                            ref = m_num_ref.group(1)
 
                 desc = line
                 desc = TEXT_DATE_RE.sub("", desc)
@@ -1008,7 +1137,8 @@ def _parse_bank_entries_from_path(abs_path, doc):
                     if (
                         prev_line
                         and not _normalize_date(prev_line)
-                        and not any(h in prev_low for h in ("balance", "credit", "debit", "opening", "remarks/description"))
+                        and not _is_bank_header_or_summary_line(prev_low)
+                        and not any(h in prev_low for h in ("balance", "credit", "debit", "remarks/description", "account"))
                     ):
                         desc = prev_line
 
