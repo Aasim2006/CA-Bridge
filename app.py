@@ -1,9 +1,13 @@
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 from datetime import timedelta
 from functools import wraps
 import io
 import logging
 import mimetypes
-import os
 import re
 import secrets
 from urllib.parse import urlsplit

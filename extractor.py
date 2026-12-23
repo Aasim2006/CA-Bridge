@@ -1,5 +1,6 @@
 import csv
 from datetime import datetime
+import gc
 import io
 import logging
 import os
@@ -139,12 +140,21 @@ _RAPID_OCR_ENGINE = None
 
 
 def _get_rapid_ocr():
-    """Lazily initialize and cache the RapidOCR engine."""
+    """Lazily initialize and cache RapidOCR engine inside OCR calls (not at app startup)."""
     global _RAPID_OCR_ENGINE
     if _RAPID_OCR_ENGINE is None:
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-        _RAPID_OCR_ENGINE = RapidOCR()
+        try:
+            _RAPID_OCR_ENGINE = RapidOCR(use_angle_cls=False)
+        except TypeError:
+            _RAPID_OCR_ENGINE = RapidOCR()
+        if hasattr(_RAPID_OCR_ENGINE, "text_recognizer") and hasattr(
+            _RAPID_OCR_ENGINE.text_recognizer, "rec_batch_num"
+        ):
+            _RAPID_OCR_ENGINE.text_recognizer.rec_batch_num = 1
     return _RAPID_OCR_ENGINE
 
 
@@ -352,58 +362,75 @@ def _extract_pdf_text(abs_path):
         return ""
 
 
-MAX_OCR_IMAGE_DIM = 1600
+MAX_OCR_IMAGE_DIM = 1050
 
 
 def _extract_image_text_with_error(abs_path):
-    """Preprocess image with Pillow (max side 1600px) and extract lines via RapidOCR."""
+    """Preprocess image to grayscale (max side 1050px), run RapidOCR, and release memory."""
     rapid_exc = None
+    img_array = None
+    results = None
     try:
         import numpy as np  # type: ignore
         from PIL import Image, ImageOps  # type: ignore
 
         with Image.open(abs_path) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            w, h = img.size
-            max_dim = max(w, h)
-            if max_dim > MAX_OCR_IMAGE_DIM:
-                img.thumbnail((MAX_OCR_IMAGE_DIM, MAX_OCR_IMAGE_DIM), Image.Resampling.LANCZOS)
-            elif max_dim < 500:
-                scale = min(3.0, MAX_OCR_IMAGE_DIM / max(1, max_dim))
-                img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-            elif max_dim < 1000:
-                scale = min(2.0, MAX_OCR_IMAGE_DIM / max(1, max_dim))
-                img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-            w, h = img.size
-
+            processed = ImageOps.exif_transpose(img).convert("L")
             try:
-                ocr = _get_rapid_ocr()
-                results, _ = ocr(np.array(img))
-                lines = _group_ocr_boxes_into_lines(results)
-                if lines:
-                    return "\n".join(lines), None
-                logger.info("RapidOCR detected 0 text lines on %s (size=%sx%s)", abs_path, w, h)
-            except Exception as exc:
-                rapid_exc = exc
-                logger.exception("RapidOCR failed on %s", abs_path)
+                w, h = processed.size
+                max_dim = max(w, h)
+                if max_dim > MAX_OCR_IMAGE_DIM:
+                    processed.thumbnail((MAX_OCR_IMAGE_DIM, MAX_OCR_IMAGE_DIM), Image.Resampling.LANCZOS)
+                elif max_dim < 500:
+                    scale = min(3.0, MAX_OCR_IMAGE_DIM / max(1, max_dim))
+                    resized = processed.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+                    processed.close()
+                    processed = resized
+                elif max_dim < 1000:
+                    scale = min(2.0, MAX_OCR_IMAGE_DIM / max(1, max_dim))
+                    resized = processed.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+                    processed.close()
+                    processed = resized
+                w, h = processed.size
 
-            try:
-                import pytesseract  # type: ignore
+                try:
+                    ocr = _get_rapid_ocr()
+                    img_array = np.array(processed)
+                    results, _ = ocr(img_array)
+                    lines = _group_ocr_boxes_into_lines(results)
+                    if lines:
+                        return "\n".join(lines), None
+                    logger.info("RapidOCR detected 0 text lines on %s (size=%sx%s)", abs_path, w, h)
+                except Exception as exc:
+                    rapid_exc = exc
+                    logger.exception("RapidOCR failed on %s", abs_path)
 
-                return pytesseract.image_to_string(img), None
-            except Exception as tess_exc:
-                if rapid_exc is not None:
-                    logger.warning(
-                        "Tesseract fallback also failed on %s after RapidOCR error: %s",
-                        abs_path,
-                        tess_exc,
-                    )
-                    return "", f"RapidOCR: {rapid_exc}; Tesseract: {tess_exc}"
-                logger.debug("Tesseract fallback unavailable/failed on %s: %s", abs_path, tess_exc)
-                return "", None
+                try:
+                    import pytesseract  # type: ignore
+
+                    return pytesseract.image_to_string(processed), None
+                except Exception as tess_exc:
+                    if rapid_exc is not None:
+                        logger.warning(
+                            "Tesseract fallback also failed on %s after RapidOCR error: %s",
+                            abs_path,
+                            tess_exc,
+                        )
+                        return "", f"RapidOCR: {rapid_exc}; Tesseract: {tess_exc}"
+                    logger.debug("Tesseract fallback unavailable/failed on %s: %s", abs_path, tess_exc)
+                    return "", None
+            finally:
+                processed.close()
+                del processed
     except Exception as exc:
         logger.exception("Image preprocessing/OCR failed on %s", abs_path)
         return "", str(exc)
+    finally:
+        if img_array is not None:
+            del img_array
+        if results is not None:
+            del results
+        gc.collect()
 
 
 def _extract_image_text(abs_path):
@@ -427,6 +454,7 @@ def extract_text_from_file(abs_path, original_filename):
         text = _extract_xlsx_text(abs_path)
     elif ext == ".pdf":
         text = _extract_pdf_text(abs_path)
+        gc.collect()
     elif ext in {".jpg", ".jpeg", ".png", ".webp"}:
         text, ocr_error = _extract_image_text_with_error(abs_path)
 
@@ -578,13 +606,14 @@ def _extract_party_from_lines(lines):
         m = PARTY_LABEL_RE.match(line.strip())
         if m:
             candidate = _clean_party(m.group(1))
+            compact_cand = re.sub(r"\s+", "", candidate.lower())
             if (
                 candidate
-                and candidate.lower() not in {"cash/self", "name", "[name]", "none", "n/a"}
+                and compact_cand not in {"cash/self", "name", "[name]", "none", "n/a"}
                 and not _is_table_header_line(candidate)
             ):
                 return candidate
-            if m.group(1).strip().lower() == "cash/self":
+            if compact_cand == "cash/self":
                 break
             if idx + 1 < len(lines):
                 nxt = _clean_party(lines[idx + 1])
